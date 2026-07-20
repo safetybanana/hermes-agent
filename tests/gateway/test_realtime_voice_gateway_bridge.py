@@ -7,6 +7,36 @@ import pytest
 
 
 @pytest.mark.asyncio
+async def test_agent_wrapper_forwards_realtime_handoff_state():
+    from gateway.config import Platform
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionSource
+
+    runner = object.__new__(GatewayRunner)
+    runner.config = SimpleNamespace(multiplex_profiles=False)
+    runner._run_agent_inner = AsyncMock(return_value={"final_response": "ok"})
+    source = SessionSource(
+        platform=Platform.DISCORD,
+        chat_id="1515605665479917680",
+        user_id="1234",
+        user_name="Hiro",
+        chat_type="channel",
+    )
+
+    result = await runner._run_agent(
+        message="Check the live gateway state.",
+        context_prompt="",
+        history=[],
+        source=source,
+        session_id="session-1",
+        realtime_handoff=True,
+    )
+
+    assert result == {"final_response": "ok"}
+    assert runner._run_agent_inner.await_args.kwargs["realtime_handoff"] is True
+
+
+@pytest.mark.asyncio
 async def test_realtime_tool_handoff_reuses_voice_source_and_marks_turn_silent():
     from gateway.config import Platform
     from gateway.run import GatewayRunner
