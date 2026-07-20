@@ -145,6 +145,69 @@ class MixerChild:
         return samples
 
 
+class StreamingMixerChild:
+    """FIFO PCM child whose bytes may arrive incrementally.
+
+    Realtime API audio deltas are not guaranteed to align with Discord's
+    20 ms frame boundary.  Keep partial bytes until a complete frame is
+    available; while the stream is open but temporarily empty, emit silence
+    without marking the child finished.
+    """
+
+    __slots__ = (
+        "name", "gain", "is_speech", "_buffer", "_closed", "_finished",
+        "_played_frames",
+    )
+
+    def __init__(self, name: str = "realtime-speech", *, gain: float = 1.0):
+        self.name = name
+        self.gain = float(gain)
+        self.is_speech = True
+        self._buffer = bytearray()
+        self._closed = False
+        self._finished = False
+        self._played_frames = 0
+
+    @property
+    def finished(self) -> bool:
+        return self._finished
+
+    def append(self, pcm: bytes) -> None:
+        if pcm and not self._closed:
+            self._buffer.extend(pcm)
+
+    def finish(self) -> None:
+        self._closed = True
+
+    def read_frame(self) -> "Optional[np.ndarray]":
+        if self._finished:
+            return None
+        if len(self._buffer) >= FRAME_SIZE:
+            chunk = bytes(self._buffer[:FRAME_SIZE])
+            del self._buffer[:FRAME_SIZE]
+            self._played_frames += 1
+        elif self._closed:
+            if not self._buffer:
+                self._finished = True
+                return None
+            chunk = bytes(self._buffer)
+            self._buffer.clear()
+            chunk += b"\x00" * (FRAME_SIZE - len(chunk))
+            self._played_frames += 1
+        else:
+            chunk = SILENCE_FRAME
+
+        np = _require_numpy()
+        samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
+        if self.gain != 1.0:
+            samples = samples * self.gain
+        return samples
+
+    @property
+    def played_ms(self) -> int:
+        return self._played_frames * FRAME_LENGTH_MS
+
+
 class VoiceMixer:
     """A continuous ``discord.AudioSource`` that mixes N child streams.
 
@@ -169,6 +232,7 @@ class VoiceMixer:
         self._lock = threading.Lock()
         self._ambient: Optional[MixerChild] = None
         self._speech: List[MixerChild] = []
+        self._speech_stream: Optional[StreamingMixerChild] = None
         self._ambient_gain = float(ambient_gain)
         self._duck_gain = float(duck_gain)
         self._speech_gain = float(speech_gain)
@@ -222,6 +286,52 @@ class VoiceMixer:
             if self._ambient is not None:
                 self._ambient.gain = self._duck_gain
 
+    def start_speech_stream(self, *, gain: Optional[float] = None) -> None:
+        """Start (or replace) the FIFO used for streamed realtime speech."""
+        with self._lock:
+            if self._speech_stream is not None:
+                try:
+                    self._speech.remove(self._speech_stream)
+                except ValueError:
+                    pass
+            child = StreamingMixerChild(
+                gain=self._speech_gain if gain is None else float(gain)
+            )
+            self._speech_stream = child
+            self._speech.append(child)
+            self._speech_active = True
+            self._duck_release_left = 0
+            if self._ambient is not None:
+                self._ambient.gain = self._duck_gain
+
+    def append_speech_stream(self, pcm: bytes) -> None:
+        """Append Discord-native PCM to the active realtime speech FIFO."""
+        if not pcm:
+            return
+        with self._lock:
+            if self._speech_stream is None:
+                child = StreamingMixerChild(gain=self._speech_gain)
+                self._speech_stream = child
+                self._speech.append(child)
+                self._speech_active = True
+                self._duck_release_left = 0
+                if self._ambient is not None:
+                    self._ambient.gain = self._duck_gain
+            self._speech_stream.append(pcm)
+
+    def finish_speech_stream(self) -> None:
+        """Mark the realtime stream complete; buffered frames still drain."""
+        with self._lock:
+            if self._speech_stream is not None:
+                self._speech_stream.finish()
+
+    def speech_stream_played_ms(self) -> int:
+        """Return audio actually pulled by Discord for the active stream."""
+        with self._lock:
+            if self._speech_stream is None:
+                return 0
+            return self._speech_stream.played_ms
+
     @property
     def speech_active(self) -> bool:
         with self._lock:
@@ -231,6 +341,7 @@ class VoiceMixer:
         """Drop any in-flight speech immediately and release the duck."""
         with self._lock:
             self._speech.clear()
+            self._speech_stream = None
             self._begin_duck_release_locked()
 
     def _begin_duck_release_locked(self) -> None:
@@ -265,6 +376,8 @@ class VoiceMixer:
                     acc = frame if acc is None else acc + frame
                     still_live.append(child)
                 self._speech = still_live
+                if self._speech_stream is not None and self._speech_stream.finished:
+                    self._speech_stream = None
                 if not self._speech and self._speech_active:
                     self._begin_duck_release_locked()
 
@@ -294,6 +407,7 @@ class VoiceMixer:
             self._closed = True
             self._ambient = None
             self._speech.clear()
+            self._speech_stream = None
 
 
 # ----------------------------------------------------------------------

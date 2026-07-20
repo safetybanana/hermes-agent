@@ -379,6 +379,36 @@ def _discord_ready_timeout_seconds() -> float:
     return 30.0
 
 
+def _read_voice_end_silence_seconds() -> float:
+    """Return the configured Discord voice end-of-turn silence window.
+
+    The historical 1.5-second default remains unchanged for existing users.
+    Values are clamped so a typo cannot make utterances split on tiny pauses or
+    leave the receiver waiting indefinitely.
+    """
+    default = 1.5
+    try:
+        from hermes_cli.config import read_raw_config
+
+        cfg = read_raw_config() or {}
+        raw = ((cfg.get("discord") or {}).get("voice_end_silence_seconds"))
+        if raw is None or raw == "":
+            return default
+        return min(5.0, max(0.3, float(raw)))
+    except (TypeError, ValueError):
+        logger.warning(
+            "Ignoring invalid discord.voice_end_silence_seconds; using %.1fs",
+            default,
+        )
+        return default
+    except Exception:
+        logger.debug(
+            "Could not read discord.voice_end_silence_seconds; using default",
+            exc_info=True,
+        )
+        return default
+
+
 class VoiceReceiver:
     """Captures and decodes voice audio from a Discord voice channel.
 
@@ -393,10 +423,20 @@ class VoiceReceiver:
     SAMPLE_RATE = 48000        # Discord native rate
     CHANNELS = 2               # Discord sends stereo
 
-    def __init__(self, voice_client, allowed_user_ids: set = None):
+    def __init__(
+        self,
+        voice_client,
+        allowed_user_ids: set = None,
+        pcm_frame_callback: Optional[Callable[[int, bytes], None]] = None,
+    ):
         self._vc = voice_client
         self._allowed_user_ids = allowed_user_ids or set()
         self._running = False
+        self._silence_threshold = _read_voice_end_silence_seconds()
+        # Optional synchronous callback invoked from Discord's SocketReader
+        # thread for every decoded 20 ms PCM frame.  Realtime integrations must
+        # hand this off to the asyncio loop with call_soon_threadsafe.
+        self._pcm_frame_callback = pcm_frame_callback
 
         # Decryption
         self._secret_key: Optional[bytes] = None
@@ -631,6 +671,15 @@ class VoiceReceiver:
             with self._lock:
                 self._buffers[ssrc].extend(pcm)
                 self._last_packet_time[ssrc] = time.monotonic()
+                user_id = self._ssrc_to_user.get(ssrc, 0)
+            callback = self._pcm_frame_callback
+            if callback and user_id:
+                allowed = self._allowed_user_ids
+                if not allowed or str(user_id) in {str(uid) for uid in allowed}:
+                    try:
+                        callback(int(user_id), pcm)
+                    except Exception:
+                        logger.debug("Realtime PCM callback failed", exc_info=True)
         except Exception as e:
             with self._lock:
                 self._decoders.pop(ssrc, None)
@@ -687,7 +736,7 @@ class VoiceReceiver:
                 # 48kHz, 16-bit, stereo = 192000 bytes/sec
                 buf_duration = len(buf) / (self.SAMPLE_RATE * self.CHANNELS * 2)
 
-                if silence_duration >= self.SILENCE_THRESHOLD and buf_duration >= self.MIN_SPEECH_DURATION:
+                if silence_duration >= self._silence_threshold and buf_duration >= self.MIN_SPEECH_DURATION:
                     user_id = ssrc_user_map.get(ssrc, 0)
                     if not user_id:
                         # SSRC not mapped (SPEAKING event missing after bot rejoin).
@@ -697,7 +746,7 @@ class VoiceReceiver:
                         completed.append((user_id, bytes(buf)))
                     self._buffers[ssrc] = bytearray()
                     self._last_packet_time.pop(ssrc, None)
-                elif silence_duration >= self.SILENCE_THRESHOLD * 2:
+                elif silence_duration >= self._silence_threshold * 2:
                     # Stale buffer with no valid user — discard
                     self._buffers.pop(ssrc, None)
                     self._last_packet_time.pop(ssrc, None)
@@ -875,6 +924,20 @@ class DiscordAdapter(BasePlatformAdapter):
         self._voice_mixers: Dict[int, Any] = {}  # guild_id -> VoiceMixer
         self._ambient_pcm_cache: Optional[bytes] = None  # decoded ambient bed
         self._voice_fx_cfg: Dict[str, Any] = self._load_voice_fx_config()
+        # Opt-in OpenAI Realtime speech-to-speech sessions.  Kept separate
+        # from the buffered STT/agent/TTS path so a failed connection can fall
+        # back without taking Discord voice down.
+        try:
+            from .realtime_voice import read_realtime_voice_config
+        except ImportError:
+            from realtime_voice import read_realtime_voice_config
+        self._realtime_voice_cfg = read_realtime_voice_config()
+        self._realtime_voice_sessions: Dict[int, Any] = {}
+        self._realtime_voice_loops: Dict[int, asyncio.AbstractEventLoop] = {}
+        self._realtime_voice_user_ids: Dict[int, str] = {}
+        self._realtime_session_factory = None
+        self._realtime_transcript_callback: Optional[Callable] = None
+        self._realtime_tool_callback: Optional[Callable] = None
         # Track threads where the bot has participated so follow-up messages
         # in those threads don't require @mention.  Persisted to disk so the
         # set survives gateway restarts.
@@ -3712,11 +3775,183 @@ class DiscordAdapter(BasePlatformAdapter):
         mixers = getattr(self, "_voice_mixers", None)
         return bool(mixers) and mixers.get(guild_id) is not None
 
-    async def join_voice_channel(self, channel) -> bool:
+    async def _start_realtime_voice(self, guild_id: int) -> bool:
+        """Start the opt-in OpenAI Realtime sidecar for one guild."""
+        cfg = getattr(self, "_realtime_voice_cfg", None)
+        if cfg is None or not cfg.enabled:
+            return False
+        mixer = getattr(self, "_voice_mixers", {}).get(guild_id)
+        if mixer is None:
+            logger.warning("Realtime voice requires the continuous voice mixer")
+            return False
+        try:
+            try:
+                from .realtime_voice import (
+                    MIRREL_REALTIME_INSTRUCTIONS,
+                    OpenAIRealtimeVoiceSession,
+                    resolve_openai_voice_key,
+                )
+            except ImportError:
+                from realtime_voice import (
+                    MIRREL_REALTIME_INSTRUCTIONS,
+                    OpenAIRealtimeVoiceSession,
+                    resolve_openai_voice_key,
+                )
+
+            api_key = resolve_openai_voice_key()
+            if not api_key:
+                logger.warning("Realtime voice enabled but no OpenAI voice key is configured")
+                return False
+
+            def _on_audio(pcm: bytes) -> None:
+                current = self._voice_mixers.get(guild_id)
+                if current is not None:
+                    current.append_speech_stream(pcm)
+
+            def _on_audio_done() -> None:
+                current = self._voice_mixers.get(guild_id)
+                if current is not None:
+                    current.finish_speech_stream()
+
+            async def _on_interrupt() -> int:
+                current = self._voice_mixers.get(guild_id)
+                played_ms = 0
+                if current is not None:
+                    played_ms = current.speech_stream_played_ms()
+                    current.stop_speech()
+                return played_ms
+
+            async def _on_user_transcript(transcript: str) -> None:
+                await self._handle_realtime_transcript(
+                    guild_id, "user", transcript
+                )
+
+            async def _on_assistant_transcript(transcript: str) -> None:
+                await self._handle_realtime_transcript(
+                    guild_id, "assistant", transcript
+                )
+
+            async def _on_error(message: str) -> None:
+                logger.warning(
+                    "Realtime voice session failed for guild %s: %s; "
+                    "buffered voice fallback remains available",
+                    guild_id,
+                    message,
+                )
+                current = self._realtime_voice_sessions.get(guild_id)
+                if current is session:
+                    self._realtime_voice_sessions.pop(guild_id, None)
+                    self._realtime_voice_loops.pop(guild_id, None)
+                    self._realtime_voice_user_ids.pop(guild_id, None)
+                    active_mixer = self._voice_mixers.get(guild_id)
+                    if active_mixer is not None:
+                        active_mixer.stop_speech()
+                    asyncio.create_task(
+                        session.close(),
+                        name=f"discord-realtime-close-{guild_id}",
+                    )
+
+            async def _on_tool_call(name: str, arguments: Dict[str, Any]) -> str:
+                if name != "consult_full_mirrel":
+                    return f"Unsupported realtime tool: {name}"
+                request = str(arguments.get("request") or "").strip()
+                if not request:
+                    return "The full-agent request was empty."
+                callback = getattr(self, "_realtime_tool_callback", None)
+                if callback is None:
+                    return "The full Hermes bridge is unavailable."
+                result = callback(guild_id=guild_id, request=request)
+                if inspect.isawaitable(result):
+                    result = await result
+                return str(result or "The full agent returned no result.")
+
+            factory = (
+                getattr(self, "_realtime_session_factory", None)
+                or OpenAIRealtimeVoiceSession
+            )
+            session = factory(
+                config=cfg,
+                api_key=api_key,
+                instructions=MIRREL_REALTIME_INSTRUCTIONS,
+                safety_identifier=f"hermes-discord-guild-{guild_id}",
+                on_audio=_on_audio,
+                on_audio_done=_on_audio_done,
+                on_user_transcript=_on_user_transcript,
+                on_assistant_transcript=_on_assistant_transcript,
+                on_interrupt=_on_interrupt,
+                on_error=_on_error,
+                on_tool_call=_on_tool_call,
+            )
+            await session.start()
+            self._realtime_voice_sessions[guild_id] = session
+            self._realtime_voice_loops[guild_id] = asyncio.get_running_loop()
+            logger.info(
+                "OpenAI Realtime voice active for guild=%s model=%s voice=%s",
+                guild_id,
+                cfg.model,
+                cfg.voice,
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Could not start Realtime voice: %s", exc, exc_info=True)
+            return False
+
+    async def _stop_realtime_voice(self, guild_id: int) -> None:
+        session = getattr(self, "_realtime_voice_sessions", {}).pop(guild_id, None)
+        getattr(self, "_realtime_voice_loops", {}).pop(guild_id, None)
+        getattr(self, "_realtime_voice_user_ids", {}).pop(guild_id, None)
+        if session is not None:
+            await session.close()
+
+    def _make_realtime_pcm_callback(self, guild_id: int) -> Optional[Callable]:
+        """Return the SocketReader-thread callback for an active session."""
+        session = getattr(self, "_realtime_voice_sessions", {}).get(guild_id)
+        loop = getattr(self, "_realtime_voice_loops", {}).get(guild_id)
+        if session is None or loop is None:
+            return None
+
+        def _submit(_user_id: int, pcm: bytes) -> None:
+            owner_id = getattr(self, "_realtime_voice_user_ids", {}).get(guild_id)
+            if owner_id is not None and str(_user_id) != str(owner_id):
+                return
+            if loop.is_closed():
+                return
+            loop.call_soon_threadsafe(session.enqueue_discord_pcm, pcm)
+
+        return _submit
+
+    async def _handle_realtime_transcript(
+        self, guild_id: int, role: str, transcript: str
+    ) -> None:
+        """Echo finalized realtime transcripts and notify the runner bridge."""
+        transcript = (transcript or "").strip()
+        if not transcript:
+            return
+        text_ch_id = self._voice_text_channels.get(guild_id)
+        if text_ch_id and self._client:
+            channel = self._client.get_channel(text_ch_id)
+            if channel:
+                safe = transcript[:1900].replace("@everyone", "@\u200beveryone").replace(
+                    "@here", "@\u200bhere"
+                )
+                label = "Voice" if role == "user" else "Mirrel · realtime"
+                try:
+                    await channel.send(f"**[{label}]** {safe}")
+                except Exception:
+                    logger.debug("Could not echo realtime transcript", exc_info=True)
+        callback = getattr(self, "_realtime_transcript_callback", None)
+        if callback:
+            result = callback(guild_id=guild_id, role=role, transcript=transcript)
+            if inspect.isawaitable(result):
+                await result
+
+    async def join_voice_channel(self, channel, *, realtime_user_id: Optional[str] = None) -> bool:
         """Join a Discord voice channel. Returns True on success."""
         if not self._client or not DISCORD_AVAILABLE:
             return False
         guild_id = channel.guild.id
+        if realtime_user_id is not None:
+            self._realtime_voice_user_ids[guild_id] = str(realtime_user_id)
 
         async with self._voice_locks.setdefault(guild_id, asyncio.Lock()):
             # Already connected in this guild?
@@ -3733,9 +3968,33 @@ class DiscordAdapter(BasePlatformAdapter):
             self._voice_clients[guild_id] = vc
             self._reset_voice_timeout(guild_id)
 
-            # Start voice receiver (Phase 2: listen to users)
+            # Realtime audio output requires the continuous PCM mixer even
+            # when ambient voice FX are disabled.  Install it before opening
+            # the Realtime socket so the first audio delta has somewhere to go.
+            realtime_requested = bool(
+                getattr(getattr(self, "_realtime_voice_cfg", None), "enabled", False)
+            )
+            if getattr(self, "_voice_fx_cfg", {}).get("enabled") or realtime_requested:
+                try:
+                    await self._install_voice_mixer(guild_id, vc)
+                except Exception as e:
+                    logger.warning("Voice mixer failed to start: %s", e)
+
+            realtime_active = False
+            if realtime_requested:
+                realtime_active = await self._start_realtime_voice(guild_id)
+
+            # Start voice receiver after Realtime is ready, attaching its
+            # decoded-frame callback only when the sidecar actually connected.
             try:
-                receiver = VoiceReceiver(vc, allowed_user_ids=self._allowed_user_ids)
+                receiver = VoiceReceiver(
+                    vc,
+                    allowed_user_ids=self._allowed_user_ids,
+                    pcm_frame_callback=(
+                        self._make_realtime_pcm_callback(guild_id)
+                        if realtime_active else None
+                    ),
+                )
                 receiver.start()
                 self._voice_receivers[guild_id] = receiver
                 self._voice_listen_tasks[guild_id] = asyncio.ensure_future(
@@ -3743,15 +4002,6 @@ class DiscordAdapter(BasePlatformAdapter):
                 )
             except Exception as e:
                 logger.warning("Voice receiver failed to start: %s", e)
-
-            # Phase 3: install the continuous mixer (ambient bed + ducked
-            # speech).  Best-effort — if it fails we fall back to the legacy
-            # one-shot FFmpegPCMAudio playback path in play_in_voice_channel.
-            if getattr(self, "_voice_fx_cfg", {}).get("enabled"):
-                try:
-                    await self._install_voice_mixer(guild_id, vc)
-                except Exception as e:
-                    logger.warning("Voice mixer failed to start: %s", e)
 
             return True
 
@@ -3765,6 +4015,9 @@ class DiscordAdapter(BasePlatformAdapter):
             listen_task = self._voice_listen_tasks.pop(guild_id, None)
             if listen_task:
                 listen_task.cancel()
+
+            # Close the external Realtime session before dropping its mixer.
+            await self._stop_realtime_voice(guild_id)
 
             # Tear down the mixer (stops the continuous outgoing stream).
             if getattr(self, "_voice_mixers", None) is not None:
@@ -4046,7 +4299,12 @@ class DiscordAdapter(BasePlatformAdapter):
             logger.error("Voice listen loop error: %s", e, exc_info=True)
 
     async def _process_voice_input(self, guild_id: int, user_id: int, pcm_data: bytes):
-        """Convert PCM -> WAV -> STT -> callback."""
+        """Convert PCM -> WAV -> STT -> callback on the buffered fallback path."""
+        # Realtime sessions already consume these same decoded frames and
+        # produce their own transcript/response. Running buffered STT too would
+        # duplicate every turn and reintroduce the old multi-second pipeline.
+        if guild_id in getattr(self, "_realtime_voice_sessions", {}):
+            return
         from tools.voice_mode import is_whisper_hallucination
 
         tmp_f = tempfile.NamedTemporaryFile(suffix=".wav", prefix="vc_listen_", delete=False)

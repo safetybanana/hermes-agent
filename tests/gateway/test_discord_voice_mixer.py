@@ -99,6 +99,38 @@ class TestVoiceMixerCore:
         mx.read()
         assert not mx.speech_active
 
+    def test_realtime_speech_chunks_play_in_fifo_order(self):
+        mx = vm.VoiceMixer()
+        first = (np.ones(vm.SAMPLES_PER_FRAME * 2) * 1000).astype(np.int16).tobytes()
+        second = (np.ones(vm.SAMPLES_PER_FRAME * 2) * 2000).astype(np.int16).tobytes()
+
+        mx.start_speech_stream()
+        mx.append_speech_stream(first)
+        assert mx.speech_active
+        assert int(np.frombuffer(mx.read(), dtype=np.int16)[0]) == 1000
+        assert mx.speech_stream_played_ms() == 20
+
+        # An open stream remains alive while briefly waiting for another delta.
+        assert mx.read() == vm.SILENCE_FRAME
+        assert mx.speech_active
+        assert mx.speech_stream_played_ms() == 20
+
+        mx.append_speech_stream(second)
+        assert int(np.frombuffer(mx.read(), dtype=np.int16)[0]) == 2000
+        assert mx.speech_stream_played_ms() == 40
+        mx.finish_speech_stream()
+        mx.read()
+        assert not mx.speech_active
+
+    def test_stop_speech_cancels_realtime_stream(self):
+        mx = vm.VoiceMixer()
+        frame = (np.ones(vm.SAMPLES_PER_FRAME * 2) * 1000).astype(np.int16).tobytes()
+        mx.start_speech_stream()
+        mx.append_speech_stream(frame)
+        mx.stop_speech()
+        assert mx.read() == vm.SILENCE_FRAME
+        assert not mx.speech_active
+
     def test_set_ambient_none_clears(self):
         mx = vm.VoiceMixer()
         mx.set_ambient(vm.synth_ambient_pcm(seconds=0.5))

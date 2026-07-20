@@ -11955,6 +11955,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
     async def _handle_message_with_agent(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard."""
+        _realtime_handoff = bool(
+            (getattr(event, "metadata", None) or {}).get("realtime_handoff")
+        )
         _msg_start_time = time.time()
         _platform_name = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
         _msg_preview = (event.text or "")[:80].replace("\n", " ")
@@ -14243,6 +14246,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             adapter._voice_input_callback = self._handle_voice_channel_input
         if hasattr(adapter, "_on_voice_disconnect"):
             adapter._on_voice_disconnect = self._handle_voice_timeout_cleanup
+        if hasattr(adapter, "_realtime_tool_callback"):
+            adapter._realtime_tool_callback = self._handle_realtime_tool_call
+        if hasattr(adapter, "_realtime_transcript_callback"):
+            adapter._realtime_transcript_callback = self._handle_realtime_transcript
         # Let the adapter's inactivity timer see the live voice-reply mode so it
         # doesn't disconnect a deliberately text-only (/voice off) session.
         if hasattr(adapter, "_voice_mode_getter"):
@@ -14250,8 +14257,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 self._voice_key(Platform.DISCORD, str(chat_id)), "off"
             )
 
+        # Realtime setup happens inside join_voice_channel; bind its authoritative
+        # text/session source before joining so an immediate tool handoff cannot
+        # race the post-connect bookkeeping below.
+        if hasattr(adapter, "_voice_sources"):
+            adapter._voice_sources[guild_id] = event.source.to_dict()
         try:
-            success = await adapter.join_voice_channel(voice_channel)
+            success = await adapter.join_voice_channel(
+                voice_channel, realtime_user_id=event.source.user_id
+            )
         except Exception as e:
             logger.warning("Failed to join voice channel: %s", e)
             adapter._voice_input_callback = None
@@ -14277,6 +14291,60 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Join failed — clear callback
         adapter._voice_input_callback = None
         return "Failed to join voice channel. Check bot permissions (Connect + Speak)."
+
+    async def _handle_realtime_tool_call(self, *, guild_id: int, request: str) -> str:
+        """Run a Realtime function request through the normal Hermes turn path.
+
+        Calling ``_handle_message`` directly intentionally avoids BasePlatformAdapter's
+        outbound delivery wrapper while retaining authorization, active-run guards,
+        session resolution, turn leases, transcript persistence, approvals, and tools.
+        The event marker suppresses streaming/TTS/progress side effects; the returned
+        final text goes back to OpenAI as the function result.
+        """
+        adapter = self.adapters.get(Platform.DISCORD)
+        source_data = getattr(adapter, "_voice_sources", {}).get(guild_id) if adapter else None
+        if not source_data:
+            return "Realtime voice is not bound to an authoritative Hermes session."
+        source = SessionSource.from_dict(source_data)
+        if not self._is_user_authorized(source):
+            return "The bound realtime voice user is not authorized."
+        request = str(request or "").strip()
+        if not request:
+            return "The full-agent request was empty."
+        event = MessageEvent(
+            text=request,
+            message_type=MessageType.TEXT,
+            source=source,
+            message_id=f"realtime-handoff-{guild_id}-{time.time_ns()}",
+            internal=False,
+            metadata={"realtime_handoff": True, "guild_id": guild_id},
+        )
+        result = await self._handle_message(event)
+        if isinstance(result, dict):
+            result = result.get("final_response") or ""
+        return str(result or "The full agent completed without a spoken result.")
+
+    async def _handle_realtime_transcript(
+        self, *, guild_id: int, role: str, transcript: str
+    ) -> None:
+        """Persist finalized Realtime turns into the bound Hermes transcript."""
+        if role not in {"user", "assistant"}:
+            return
+        transcript = str(transcript or "").strip()
+        if not transcript:
+            return
+        adapter = self.adapters.get(Platform.DISCORD)
+        source_data = getattr(adapter, "_voice_sources", {}).get(guild_id) if adapter else None
+        if not source_data:
+            return
+        source = SessionSource.from_dict(source_data)
+        if not self._is_user_authorized(source):
+            return
+        session_entry = await self.async_session_store.get_or_create_session(source)
+        await self.async_session_store.append_to_transcript(
+            session_entry.session_id,
+            {"role": role, "content": transcript},
+        )
 
     async def _handle_voice_channel_leave(self, event: MessageEvent) -> str:
         """Leave the Discord voice channel."""
@@ -14438,6 +14506,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
           in which case the base adapter won't have text for auto-TTS so the
           runner must handle it.
         """
+        if (getattr(event, "metadata", None) or {}).get("realtime_handoff"):
+            return False
         if not response or response.startswith("Error:"):
             return False
 
@@ -19031,7 +19101,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Disable tool progress for webhooks - they don't support message editing,
         # so each progress line would be sent as a separate message.
         from gateway.config import Platform
-        tool_progress_enabled = progress_mode not in {"off", "log"} and source.platform != Platform.WEBHOOK
+        tool_progress_enabled = (
+            not _realtime_handoff
+            and progress_mode not in {"off", "log"}
+            and source.platform != Platform.WEBHOOK
+        )
         # Live working-state status for text-rendering typing indicators
         # (Slack's assistant status line). Independent of tool_progress —
         # Slack defaults tool_progress off (permanent lines spam channels)
@@ -19060,7 +19134,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             require_platform_override_for={Platform.MATTERMOST},
         )
         interim_assistant_messages_enabled = (
-            source.platform != Platform.WEBHOOK
+            not _realtime_handoff
+            and source.platform != Platform.WEBHOOK
             and interim_assistant_messages_mode != "off"
         )
         # thinking_progress is independent — if enabled, we need the progress
@@ -19095,7 +19170,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # other platform / when not in a voice channel.
         _voice_ack_fired = [False]
         _voice_ack_guild: List[Optional[int]] = [None]
-        if source.platform == Platform.DISCORD:
+        if source.platform == Platform.DISCORD and not _realtime_handoff:
             _va = self.adapters.get(Platform.DISCORD)
             # source.chat_id is the linked text channel; resolve the guild whose
             # voice connection is bound to it (mirrors DiscordAdapter.play_tts).
@@ -19991,6 +20066,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 if _plat_streaming is None
                 else bool(_plat_streaming)
             )
+            if _realtime_handoff:
+                _streaming_enabled = False
             _want_stream_deltas = _streaming_enabled
             _want_interim_messages = interim_assistant_messages_enabled
             _want_interim_consumer = _want_interim_messages

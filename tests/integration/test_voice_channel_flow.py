@@ -9,7 +9,35 @@ Requires: PyNaCl>=1.5.0, discord.py[voice] (opus codec)
 
 import struct
 import time
+from unittest.mock import patch
+
 import pytest
+
+
+class TestVoiceEndSilenceConfig:
+    def test_defaults_to_historical_value(self):
+        from plugins.platforms.discord.adapter import _read_voice_end_silence_seconds
+
+        with patch("hermes_cli.config.read_raw_config", return_value={}):
+            assert _read_voice_end_silence_seconds() == 1.5
+
+    def test_reads_configured_value(self):
+        from plugins.platforms.discord.adapter import _read_voice_end_silence_seconds
+
+        config = {"discord": {"voice_end_silence_seconds": 0.8}}
+        with patch("hermes_cli.config.read_raw_config", return_value=config):
+            assert _read_voice_end_silence_seconds() == 0.8
+
+    @pytest.mark.parametrize(
+        ("configured", "expected"),
+        [(0.01, 0.3), (99, 5.0), ("bad", 1.5)],
+    )
+    def test_clamps_or_rejects_unsafe_values(self, configured, expected):
+        from plugins.platforms.discord.adapter import _read_voice_end_silence_seconds
+
+        config = {"discord": {"voice_end_silence_seconds": configured}}
+        with patch("hermes_cli.config.read_raw_config", return_value=config):
+            assert _read_voice_end_silence_seconds() == expected
 
 pytestmark = pytest.mark.integration
 
@@ -117,7 +145,8 @@ def _build_padded_rtp_packet(
 
 
 def _make_voice_receiver(secret_key, dave_session=None, bot_ssrc=9999,
-                         allowed_user_ids=None, members=None):
+                         allowed_user_ids=None, members=None,
+                         pcm_frame_callback=None):
     """Create a VoiceReceiver with real secret key."""
     vc = MagicMock()
     vc._connection.secret_key = list(secret_key)
@@ -129,7 +158,11 @@ def _make_voice_receiver(secret_key, dave_session=None, bot_ssrc=9999,
     vc.user = SimpleNamespace(id=bot_ssrc)
     vc.channel = MagicMock()
     vc.channel.members = members or []
-    receiver = VoiceReceiver(vc, allowed_user_ids=allowed_user_ids)
+    receiver = VoiceReceiver(
+        vc,
+        allowed_user_ids=allowed_user_ids,
+        pcm_frame_callback=pcm_frame_callback,
+    )
     receiver.start()
     return receiver
 
@@ -190,6 +223,21 @@ class TestRealNaClDecrypt:
         assert 100 in receiver._buffers
         buf_size = len(receiver._buffers[100])
         assert buf_size > 0, "Multiple packets should accumulate in buffer"
+
+    def test_decoded_pcm_is_emitted_immediately_for_realtime_streaming(self):
+        """A mapped user's decoded frame reaches realtime before utterance end."""
+        key = _make_secret_key()
+        callback = MagicMock()
+        receiver = _make_voice_receiver(key, pcm_frame_callback=callback)
+        receiver.map_ssrc(100, 42)
+
+        packet = _build_encrypted_rtp_packet(key, b'\xf8\xff\xfe', ssrc=100)
+        receiver._on_packet(packet)
+
+        callback.assert_called_once()
+        user_id, pcm = callback.call_args.args
+        assert user_id == 42
+        assert len(pcm) > 0
 
     def test_different_ssrcs_separate_buffers(self):
         """Packets from different SSRCs → separate buffers."""
