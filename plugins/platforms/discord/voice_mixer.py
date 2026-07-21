@@ -46,6 +46,14 @@ import logging
 import threading
 from typing import TYPE_CHECKING, List, Optional
 
+try:
+    from discord import AudioSource as DiscordAudioSource
+except ImportError:
+    # Keep the plugin importable when the optional Discord dependency is not
+    # installed. The adapter cannot start voice in that environment anyway.
+    class DiscordAudioSource:
+        pass
+
 if TYPE_CHECKING:  # numpy is an optional ("voice" extra) dep — never import at runtime top-level
     import numpy as np
 
@@ -208,7 +216,7 @@ class StreamingMixerChild:
         return self._played_frames * FRAME_LENGTH_MS
 
 
-class VoiceMixer:
+class VoiceMixer(DiscordAudioSource):
     """A continuous ``discord.AudioSource`` that mixes N child streams.
 
     Use :meth:`set_ambient` to install/replace the looping idle bed and

@@ -10,6 +10,7 @@ Uses discord.py library for:
 """
 
 import asyncio
+import copy
 import datetime as dt
 import hashlib
 import inspect
@@ -644,9 +645,16 @@ class VoiceReceiver:
                 return
 
         # --- DAVE E2EE decrypt ---
+        with self._lock:
+            user_id = self._ssrc_to_user.get(ssrc, 0)
+        if not user_id and self._pcm_frame_callback is not None:
+            # The receiver is installed after joining, so Discord may have
+            # emitted SPEAKING before our hook existed.  Realtime cannot wait
+            # until end-of-utterance silence inference: it needs the first
+            # decoded frames immediately, and DAVE also needs the user ID
+            # before it can decrypt them.
+            user_id = self._infer_user_for_ssrc(ssrc)
         if self._dave_session:
-            with self._lock:
-                user_id = self._ssrc_to_user.get(ssrc, 0)
             if user_id:
                 try:
                     import davey
@@ -694,7 +702,7 @@ class VoiceReceiver:
     # Silence detection
     # ------------------------------------------------------------------
 
-    def _infer_user_for_ssrc(self, ssrc: int) -> int:
+    def _infer_user_for_ssrc(self, ssrc: int, *, lock_held: bool = False) -> int:
         """Try to infer user_id for an unmapped SSRC.
 
         When the bot rejoins a voice channel, Discord may not resend
@@ -707,13 +715,16 @@ class VoiceReceiver:
                 return 0
             bot_id = self._vc.user.id if self._vc.user else 0
             allowed = self._allowed_user_ids
-            candidates = [
-                m.id for m in channel.members
-                if m.id != bot_id and (not allowed or str(m.id) in allowed)
-            ]
-            if len(candidates) == 1:
-                uid = candidates[0]
-                self._ssrc_to_user[ssrc] = uid
+            participants = [m.id for m in channel.members if m.id != bot_id]
+            if len(participants) == 1:
+                uid = participants[0]
+                if allowed and str(uid) not in allowed:
+                    return 0
+                if lock_held:
+                    self._ssrc_to_user[ssrc] = uid
+                else:
+                    with self._lock:
+                        self._ssrc_to_user[ssrc] = uid
                 logger.info("Auto-mapped ssrc=%d -> user=%d (sole allowed member)", ssrc, uid)
                 return uid
         except Exception:
@@ -741,7 +752,7 @@ class VoiceReceiver:
                     if not user_id:
                         # SSRC not mapped (SPEAKING event missing after bot rejoin).
                         # Infer from allowed users in the voice channel.
-                        user_id = self._infer_user_for_ssrc(ssrc)
+                        user_id = self._infer_user_for_ssrc(ssrc, lock_held=True)
                     if user_id:
                         completed.append((user_id, bytes(buf)))
                     self._buffers[ssrc] = bytearray()
@@ -933,11 +944,12 @@ class DiscordAdapter(BasePlatformAdapter):
             from realtime_voice import read_realtime_voice_config
         self._realtime_voice_cfg = read_realtime_voice_config()
         self._realtime_voice_sessions: Dict[int, Any] = {}
+        self._retired_realtime_voice_sessions: Dict[int, List[Any]] = {}
         self._realtime_voice_loops: Dict[int, asyncio.AbstractEventLoop] = {}
         self._realtime_voice_user_ids: Dict[int, str] = {}
         self._realtime_session_factory = None
         self._realtime_transcript_callback: Optional[Callable] = None
-        self._realtime_tool_callback: Optional[Callable] = None
+        self._realtime_turn_callback: Optional[Callable] = None
         # Track threads where the bot has participated so follow-up messages
         # in those threads don't require @mention.  Persisted to disk so the
         # set survives gateway restarts.
@@ -3666,7 +3678,10 @@ class DiscordAdapter(BasePlatformAdapter):
         """
         if self._ambient_pcm_cache is not None:
             return self._ambient_pcm_cache
-        if not self._voice_fx_cfg.get("ambient_enabled"):
+        if (
+            not self._voice_fx_cfg.get("enabled")
+            or not self._voice_fx_cfg.get("ambient_enabled")
+        ):
             return None
         try:
             from voice_mixer import decode_to_pcm, synth_ambient_pcm
@@ -3721,7 +3736,10 @@ class DiscordAdapter(BasePlatformAdapter):
         a turn, so the user hears "let me look into that" before the bot goes
         quiet to work.  No-op unless the mixer is installed and acks enabled.
         """
-        if not self._voice_fx_cfg.get("ack_enabled"):
+        if (
+            not self._voice_fx_cfg.get("enabled")
+            or not self._voice_fx_cfg.get("ack_enabled")
+        ):
             return False
         mixer = self._voice_mixers.get(guild_id)
         if mixer is None:
@@ -3787,21 +3805,79 @@ class DiscordAdapter(BasePlatformAdapter):
         try:
             try:
                 from .realtime_voice import (
+                    MAX_AUTHORITATIVE_SPEECH_CHARS,
                     MIRREL_REALTIME_INSTRUCTIONS,
                     OpenAIRealtimeVoiceSession,
                     resolve_openai_voice_key,
                 )
             except ImportError:
                 from realtime_voice import (
+                    MAX_AUTHORITATIVE_SPEECH_CHARS,
                     MIRREL_REALTIME_INSTRUCTIONS,
                     OpenAIRealtimeVoiceSession,
                     resolve_openai_voice_key,
                 )
 
+            previous_active = self._realtime_voice_sessions.pop(guild_id, None)
+            previous_retired = self._retired_realtime_voice_sessions.pop(
+                guild_id, []
+            )
+            self._realtime_voice_loops.pop(guild_id, None)
+            previous_sessions = list(previous_retired)
+            if previous_active is not None and not any(
+                item is previous_active for item in previous_sessions
+            ):
+                previous_sessions.append(previous_active)
+            if previous_sessions:
+                active_mixer = self._voice_mixers.get(guild_id)
+                if active_mixer is not None:
+                    active_mixer.stop_speech()
+            close_results = await asyncio.gather(
+                *(previous_session.close() for previous_session in previous_sessions),
+                return_exceptions=True,
+            )
+            failed_predecessors = [
+                previous_session
+                for previous_session, result in zip(
+                    previous_sessions, close_results
+                )
+                if isinstance(result, BaseException)
+            ]
+            if failed_predecessors:
+                self._retired_realtime_voice_sessions[guild_id] = failed_predecessors
+                logger.error(
+                    "Could not close %d predecessor Realtime session(s); "
+                    "replacement aborted",
+                    len(failed_predecessors),
+                )
+                return False
+
             api_key = resolve_openai_voice_key()
             if not api_key:
                 logger.warning("Realtime voice enabled but no OpenAI voice key is configured")
                 return False
+
+            # A failed renderer can outlive its active Discord binding while an
+            # authoritative Hermes turn finishes. Freeze that turn's security
+            # context now so a later guild rebind cannot redirect old work into
+            # a different user or text-channel session.
+            bound_source_data = copy.deepcopy(
+                getattr(self, "_voice_sources", {}).get(guild_id)
+            )
+            bound_text_ch_id = (
+                bound_source_data.get("chat_id")
+                if bound_source_data
+                else getattr(self, "_voice_text_channels", {}).get(guild_id)
+            )
+            try:
+                bound_text_ch_id = int(bound_text_ch_id)
+            except (TypeError, ValueError):
+                pass
+            bound_owner_id = getattr(self, "_realtime_voice_user_ids", {}).get(
+                guild_id
+            )
+            if bound_owner_id is None and bound_source_data:
+                bound_owner_id = bound_source_data.get("user_id")
 
             def _on_audio(pcm: bytes) -> None:
                 current = self._voice_mixers.get(guild_id)
@@ -3821,14 +3897,109 @@ class DiscordAdapter(BasePlatformAdapter):
                     current.stop_speech()
                 return played_ms
 
-            async def _on_user_transcript(transcript: str) -> None:
+            preserved_reply_text: Optional[str] = None
+
+            async def _on_user_transcript(transcript: str) -> Optional[str]:
+                nonlocal preserved_reply_text
+                preserved_reply_text = None
+                text_ch_id = bound_text_ch_id
+                mode_getter = getattr(self, "_voice_mode_getter", None)
+                if text_ch_id is not None and mode_getter is not None:
+                    try:
+                        voice_mode = mode_getter(str(text_ch_id))
+                    except Exception:
+                        voice_mode = None
+                    if voice_mode == "off":
+                        text_callback = getattr(self, "_voice_input_callback", None)
+                        if text_callback is not None:
+                            owner_id = bound_owner_id or "0"
+                            try:
+                                owner_id = int(owner_id)
+                            except (TypeError, ValueError):
+                                pass
+                            result = text_callback(
+                                guild_id,
+                                owner_id,
+                                transcript,
+                                source_data=bound_source_data,
+                            )
+                            if inspect.isawaitable(result):
+                                await result
+                        return None
                 await self._handle_realtime_transcript(
-                    guild_id, "user", transcript
+                    guild_id,
+                    "user",
+                    transcript,
+                    notify_runner=False,
+                    text_ch_id=bound_text_ch_id,
                 )
+                callback = getattr(self, "_realtime_turn_callback", None)
+                if callback is None:
+                    return "The full Hermes voice bridge is unavailable."
+                result = callback(
+                    guild_id=guild_id,
+                    request=transcript,
+                    source_data=bound_source_data,
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+                authoritative_text = str(result or "The full agent returned no result.")
+                if (
+                    text_ch_id is not None
+                    and len(authoritative_text) > MAX_AUTHORITATIVE_SPEECH_CHARS
+                ):
+                    delivery = await self.send(
+                        str(text_ch_id),
+                        authoritative_text,
+                        metadata={"non_conversational": True},
+                    )
+                    if not delivery.success:
+                        logger.warning(
+                            "Could not post full oversized voice reply to Discord: %s",
+                            delivery.error,
+                        )
+                    else:
+                        preserved_reply_text = authoritative_text
+                return authoritative_text
+
+            async def _on_speech_failure(
+                authoritative_text: str,
+                reason: str,
+            ) -> None:
+                nonlocal preserved_reply_text
+                if authoritative_text == preserved_reply_text:
+                    return
+                text_ch_id = bound_text_ch_id
+                if text_ch_id is None:
+                    logger.error(
+                        "Realtime speech failed and no Discord text channel is "
+                        "bound for preserving the authoritative reply: %s",
+                        reason,
+                    )
+                    return
+                delivery = await self.send(
+                    str(text_ch_id),
+                    authoritative_text,
+                    metadata={
+                        "non_conversational": True,
+                        "realtime_speech_failure": True,
+                    },
+                )
+                if delivery.success:
+                    preserved_reply_text = authoritative_text
+                else:
+                    logger.error(
+                        "Could not preserve failed Realtime speech reply in Discord: %s",
+                        delivery.error,
+                    )
 
             async def _on_assistant_transcript(transcript: str) -> None:
                 await self._handle_realtime_transcript(
-                    guild_id, "assistant", transcript
+                    guild_id,
+                    "assistant",
+                    transcript,
+                    notify_runner=False,
+                    text_ch_id=bound_text_ch_id,
                 )
 
             async def _on_error(message: str) -> None:
@@ -3841,29 +4012,17 @@ class DiscordAdapter(BasePlatformAdapter):
                 current = self._realtime_voice_sessions.get(guild_id)
                 if current is session:
                     self._realtime_voice_sessions.pop(guild_id, None)
+                    retired = self._retired_realtime_voice_sessions.setdefault(
+                        guild_id, []
+                    )
+                    if not any(item is session for item in retired):
+                        retired.append(session)
                     self._realtime_voice_loops.pop(guild_id, None)
                     self._realtime_voice_user_ids.pop(guild_id, None)
                     active_mixer = self._voice_mixers.get(guild_id)
                     if active_mixer is not None:
                         active_mixer.stop_speech()
-                    asyncio.create_task(
-                        session.close(),
-                        name=f"discord-realtime-close-{guild_id}",
-                    )
 
-            async def _on_tool_call(name: str, arguments: Dict[str, Any]) -> str:
-                if name != "consult_full_mirrel":
-                    return f"Unsupported realtime tool: {name}"
-                request = str(arguments.get("request") or "").strip()
-                if not request:
-                    return "The full-agent request was empty."
-                callback = getattr(self, "_realtime_tool_callback", None)
-                if callback is None:
-                    return "The full Hermes bridge is unavailable."
-                result = callback(guild_id=guild_id, request=request)
-                if inspect.isawaitable(result):
-                    result = await result
-                return str(result or "The full agent returned no result.")
 
             factory = (
                 getattr(self, "_realtime_session_factory", None)
@@ -3879,8 +4038,8 @@ class DiscordAdapter(BasePlatformAdapter):
                 on_user_transcript=_on_user_transcript,
                 on_assistant_transcript=_on_assistant_transcript,
                 on_interrupt=_on_interrupt,
+                on_speech_failure=_on_speech_failure,
                 on_error=_on_error,
-                on_tool_call=_on_tool_call,
             )
             await session.start()
             self._realtime_voice_sessions[guild_id] = session
@@ -3898,20 +4057,39 @@ class DiscordAdapter(BasePlatformAdapter):
 
     async def _stop_realtime_voice(self, guild_id: int) -> None:
         session = getattr(self, "_realtime_voice_sessions", {}).pop(guild_id, None)
+        retired = getattr(self, "_retired_realtime_voice_sessions", {}).pop(
+            guild_id, []
+        )
         getattr(self, "_realtime_voice_loops", {}).pop(guild_id, None)
         getattr(self, "_realtime_voice_user_ids", {}).pop(guild_id, None)
-        if session is not None:
-            await session.close()
+        sessions = list(retired)
+        if session is not None and not any(item is session for item in sessions):
+            sessions.append(session)
+        close_results = await asyncio.gather(
+            *(tracked_session.close() for tracked_session in sessions),
+            return_exceptions=True,
+        )
+        failed_sessions = [
+            tracked_session
+            for tracked_session, result in zip(sessions, close_results)
+            if isinstance(result, BaseException)
+        ]
+        if failed_sessions:
+            self._retired_realtime_voice_sessions[guild_id] = failed_sessions
+            logger.error(
+                "Could not close %d Realtime session(s) during stop",
+                len(failed_sessions),
+            )
 
     def _make_realtime_pcm_callback(self, guild_id: int) -> Optional[Callable]:
         """Return the SocketReader-thread callback for an active session."""
         session = getattr(self, "_realtime_voice_sessions", {}).get(guild_id)
         loop = getattr(self, "_realtime_voice_loops", {}).get(guild_id)
-        if session is None or loop is None:
+        owner_id = getattr(self, "_realtime_voice_user_ids", {}).get(guild_id)
+        if session is None or loop is None or owner_id is None:
             return None
 
         def _submit(_user_id: int, pcm: bytes) -> None:
-            owner_id = getattr(self, "_realtime_voice_user_ids", {}).get(guild_id)
             if owner_id is not None and str(_user_id) != str(owner_id):
                 return
             if loop.is_closed():
@@ -3921,13 +4099,20 @@ class DiscordAdapter(BasePlatformAdapter):
         return _submit
 
     async def _handle_realtime_transcript(
-        self, guild_id: int, role: str, transcript: str
+        self,
+        guild_id: int,
+        role: str,
+        transcript: str,
+        *,
+        notify_runner: bool = True,
+        text_ch_id: Optional[int] = None,
     ) -> None:
         """Echo finalized realtime transcripts and notify the runner bridge."""
         transcript = (transcript or "").strip()
         if not transcript:
             return
-        text_ch_id = self._voice_text_channels.get(guild_id)
+        if text_ch_id is None:
+            text_ch_id = self._voice_text_channels.get(guild_id)
         if text_ch_id and self._client:
             channel = self._client.get_channel(text_ch_id)
             if channel:
@@ -3939,41 +4124,80 @@ class DiscordAdapter(BasePlatformAdapter):
                     await channel.send(f"**[{label}]** {safe}")
                 except Exception:
                     logger.debug("Could not echo realtime transcript", exc_info=True)
-        callback = getattr(self, "_realtime_transcript_callback", None)
+        callback = (
+            getattr(self, "_realtime_transcript_callback", None)
+            if notify_runner
+            else None
+        )
         if callback:
             result = callback(guild_id=guild_id, role=role, transcript=transcript)
             if inspect.isawaitable(result):
                 await result
 
-    async def join_voice_channel(self, channel, *, realtime_user_id: Optional[str] = None) -> bool:
+    async def join_voice_channel(
+        self,
+        channel,
+        *,
+        realtime_user_id: Optional[str] = None,
+        realtime_source: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         """Join a Discord voice channel. Returns True on success."""
         if not self._client or not DISCORD_AVAILABLE:
             return False
         guild_id = channel.guild.id
-        if realtime_user_id is not None:
-            self._realtime_voice_user_ids[guild_id] = str(realtime_user_id)
+        realtime_requested = bool(
+            getattr(getattr(self, "_realtime_voice_cfg", None), "enabled", False)
+        )
+
+        def _publish_realtime_binding() -> None:
+            if realtime_user_id is not None:
+                self._realtime_voice_user_ids[guild_id] = str(realtime_user_id)
+            if realtime_source is not None:
+                self._voice_sources[guild_id] = copy.deepcopy(realtime_source)
 
         async with self._voice_locks.setdefault(guild_id, asyncio.Lock()):
             # Already connected in this guild?
             existing = self._voice_clients.get(guild_id)
             if existing and existing.is_connected():
-                if existing.channel.id == channel.id:
-                    self._reset_voice_timeout(guild_id)
-                    return True
-                await existing.move_to(channel)
+                if existing.channel.id != channel.id:
+                    await existing.move_to(channel)
+                receiver = self._voice_receivers.get(guild_id)
+                if receiver is not None:
+                    # Stop the socket-reader thread from submitting new-owner
+                    # PCM to the predecessor session while the binding swaps.
+                    receiver._pcm_frame_callback = None
+                _publish_realtime_binding()
                 self._reset_voice_timeout(guild_id)
+                realtime_active = False
+                if realtime_requested:
+                    if self._voice_mixers.get(guild_id) is None:
+                        try:
+                            await self._install_voice_mixer(guild_id, existing)
+                        except Exception as exc:
+                            logger.warning(
+                                "Voice mixer failed during Realtime rebind: %s",
+                                exc,
+                            )
+                    if self._voice_mixers.get(guild_id) is not None:
+                        realtime_active = await self._start_realtime_voice(guild_id)
+                    else:
+                        await self._stop_realtime_voice(guild_id)
+                if receiver is not None:
+                    receiver._pcm_frame_callback = (
+                        self._make_realtime_pcm_callback(guild_id)
+                        if realtime_active
+                        else None
+                    )
                 return True
 
             vc = await channel.connect()
             self._voice_clients[guild_id] = vc
+            _publish_realtime_binding()
             self._reset_voice_timeout(guild_id)
 
             # Realtime audio output requires the continuous PCM mixer even
             # when ambient voice FX are disabled.  Install it before opening
             # the Realtime socket so the first audio delta has somewhere to go.
-            realtime_requested = bool(
-                getattr(getattr(self, "_realtime_voice_cfg", None), "enabled", False)
-            )
             if getattr(self, "_voice_fx_cfg", {}).get("enabled") or realtime_requested:
                 try:
                     await self._install_voice_mixer(guild_id, vc)

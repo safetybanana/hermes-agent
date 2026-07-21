@@ -77,6 +77,8 @@ def _make_runner(tmp_path):
     runner = object.__new__(GatewayRunner)
     runner.adapters = {}
     runner._voice_mode = {}
+    runner._voice_channel_reply_chats = set()
+    runner._voice_channel_muted_chats = set()
     runner._VOICE_MODE_PATH = tmp_path / "gateway_voice_mode.json"
     runner._session_db = None
     runner.session_store = MagicMock()
@@ -108,6 +110,30 @@ class TestHandleVoiceCommand:
         result = await runner._handle_voice_command(event)
         assert "disabled" in result.lower()
         assert runner._voice_mode["telegram:123"] == "off"
+
+    @pytest.mark.asyncio
+    async def test_voice_off_is_hard_override_while_connected(self, runner):
+        event = _make_event("/voice off")
+        event.source.platform.value = "discord"
+        runner._voice_channel_reply_chats.add("discord:123")
+
+        result = await runner._handle_voice_command(event)
+
+        assert "disabled" in result.lower()
+        assert runner._effective_voice_mode(event.source.platform, "123") == "off"
+        assert "discord:123" in runner._voice_channel_muted_chats
+
+    @pytest.mark.asyncio
+    async def test_bare_voice_disables_effectively_active_connection(self, runner):
+        event = _make_event("/voice")
+        event.source.platform.value = "discord"
+        runner._voice_channel_reply_chats.add("discord:123")
+
+        result = await runner._handle_voice_command(event)
+
+        assert "disabled" in result.lower()
+        assert runner._voice_mode["discord:123"] == "off"
+        assert "discord:123" in runner._voice_channel_muted_chats
 
     @pytest.mark.asyncio
     async def test_voice_tts(self, runner):
@@ -826,7 +852,7 @@ class TestVoiceChannelCommands:
 
     @pytest.mark.asyncio
     async def test_join_success(self, runner):
-        """Successful join sets voice_mode and returns confirmation."""
+        """Successful join uses connection-scoped reply state."""
         mock_channel = MagicMock()
         mock_channel.name = "General"
         mock_adapter = AsyncMock()
@@ -842,9 +868,132 @@ class TestVoiceChannelCommands:
         result = await runner._handle_voice_channel_join(event)
         assert "joined" in result.lower()
         assert "General" in result
-        assert runner._voice_mode["discord:123"] == "all"
+        assert "discord:123" in runner._voice_channel_reply_chats
+        assert runner._voice_mode.get("discord:123") != "all"
+        assert not runner._VOICE_MODE_PATH.exists()
         assert mock_adapter._voice_sources[111]["chat_id"] == "123"
         assert mock_adapter._voice_sources[111]["chat_type"] == "group"
+
+    @pytest.mark.asyncio
+    async def test_join_rebind_clears_previous_text_channel_marker(self, runner):
+        mock_channel = MagicMock(name="General")
+        mock_channel.name = "General"
+        mock_adapter = AsyncMock()
+        mock_adapter.join_voice_channel = AsyncMock(return_value=True)
+        mock_adapter.get_user_voice_channel = AsyncMock(return_value=mock_channel)
+        mock_adapter._voice_text_channels = {111: 999}
+        mock_adapter._voice_sources = {}
+        mock_adapter._voice_input_callback = None
+        mock_adapter._auto_tts_enabled_chats = {"999"}
+        mock_adapter._auto_tts_disabled_chats = set()
+        runner._voice_mode["discord:999"] = "off"
+        runner._voice_channel_reply_chats.add("discord:999")
+        runner._voice_channel_muted_chats.add("discord:999")
+        event = self._make_discord_event(chat_id="123")
+        runner.adapters[event.source.platform] = mock_adapter
+
+        await runner._handle_voice_channel_join(event)
+
+        assert "discord:999" not in runner._voice_channel_reply_chats
+        assert "discord:999" not in runner._voice_channel_muted_chats
+        assert "discord:123" in runner._voice_channel_reply_chats
+        assert "999" not in mock_adapter._auto_tts_enabled_chats
+        assert "999" in mock_adapter._auto_tts_disabled_chats
+
+    @pytest.mark.asyncio
+    async def test_same_guild_join_bookkeeping_is_serialized(self, runner):
+        import asyncio
+
+        mock_channel = MagicMock(name="General")
+        mock_channel.name = "General"
+        mock_adapter = AsyncMock()
+        active_joins = 0
+        peak_joins = 0
+
+        async def join_voice_channel(*_args, **_kwargs):
+            nonlocal active_joins, peak_joins
+            active_joins += 1
+            peak_joins = max(peak_joins, active_joins)
+            await asyncio.sleep(0.01)
+            active_joins -= 1
+            return True
+
+        mock_adapter.join_voice_channel = AsyncMock(side_effect=join_voice_channel)
+        mock_adapter.get_user_voice_channel = AsyncMock(return_value=mock_channel)
+        mock_adapter._voice_text_channels = {111: 999}
+        mock_adapter._voice_sources = {}
+        mock_adapter._voice_input_callback = None
+        event_a = self._make_discord_event(chat_id="123")
+        event_b = self._make_discord_event(chat_id="456")
+        event_b.source.platform = event_a.source.platform
+        runner.adapters[event_a.source.platform] = mock_adapter
+
+        await asyncio.gather(
+            runner._handle_voice_channel_join(event_a),
+            runner._handle_voice_channel_join(event_b),
+        )
+
+        assert peak_joins == 1
+
+    @pytest.mark.asyncio
+    async def test_same_guild_join_and_leave_bookkeeping_is_serialized(self, runner):
+        import asyncio
+
+        mock_channel = MagicMock(name="General")
+        mock_channel.name = "General"
+        mock_adapter = AsyncMock()
+        active_transports = 0
+        peak_transports = 0
+
+        async def transport(*_args, **_kwargs):
+            nonlocal active_transports, peak_transports
+            active_transports += 1
+            peak_transports = max(peak_transports, active_transports)
+            await asyncio.sleep(0.01)
+            active_transports -= 1
+            return True
+
+        mock_adapter.join_voice_channel = AsyncMock(side_effect=transport)
+        mock_adapter.leave_voice_channel = AsyncMock(side_effect=transport)
+        mock_adapter.get_user_voice_channel = AsyncMock(return_value=mock_channel)
+        mock_adapter.is_in_voice_channel = MagicMock(return_value=True)
+        mock_adapter._voice_text_channels = {111: 999}
+        mock_adapter._voice_sources = {}
+        mock_adapter._voice_input_callback = MagicMock()
+        join_event = self._make_discord_event(chat_id="123")
+        leave_event = self._make_discord_event(
+            text="/voice leave",
+            chat_id="123",
+        )
+        leave_event.source.platform = join_event.source.platform
+        runner.adapters[join_event.source.platform] = mock_adapter
+
+        await asyncio.gather(
+            runner._handle_voice_channel_join(join_event),
+            runner._handle_voice_channel_leave(leave_event),
+        )
+
+        assert peak_transports == 1
+
+    @pytest.mark.asyncio
+    async def test_join_state_does_not_survive_gateway_restart(self, runner, tmp_path):
+        mock_channel = MagicMock(name="General")
+        mock_channel.name = "General"
+        mock_adapter = AsyncMock()
+        mock_adapter.join_voice_channel = AsyncMock(return_value=True)
+        mock_adapter.get_user_voice_channel = AsyncMock(return_value=mock_channel)
+        mock_adapter._voice_text_channels = {}
+        mock_adapter._voice_sources = {}
+        mock_adapter._voice_input_callback = None
+        event = self._make_discord_event()
+        runner.adapters[event.source.platform] = mock_adapter
+
+        await runner._handle_voice_channel_join(event)
+
+        restarted = _make_runner(tmp_path)
+        restarted._voice_mode = restarted._load_voice_modes()
+        assert "discord:123" not in restarted._voice_channel_reply_chats
+        assert restarted._voice_mode.get("discord:123", "off") == "off"
 
     @pytest.mark.asyncio
     async def test_join_failure(self, runner):
@@ -854,6 +1003,8 @@ class TestVoiceChannelCommands:
         mock_adapter = AsyncMock()
         mock_adapter.join_voice_channel = AsyncMock(return_value=False)
         mock_adapter.get_user_voice_channel = AsyncMock(return_value=mock_channel)
+        mock_adapter._voice_text_channels = {}
+        mock_adapter._voice_sources = {}
         event = self._make_discord_event()
         runner.adapters[event.source.platform] = mock_adapter
         result = await runner._handle_voice_channel_join(event)
@@ -867,6 +1018,8 @@ class TestVoiceChannelCommands:
         mock_adapter = AsyncMock()
         mock_adapter.join_voice_channel = AsyncMock(side_effect=RuntimeError("No permission"))
         mock_adapter.get_user_voice_channel = AsyncMock(return_value=mock_channel)
+        mock_adapter._voice_text_channels = {}
+        mock_adapter._voice_sources = {}
         event = self._make_discord_event()
         runner.adapters[event.source.platform] = mock_adapter
         result = await runner._handle_voice_channel_join(event)
@@ -882,6 +1035,8 @@ class TestVoiceChannelCommands:
             side_effect=RuntimeError("PyNaCl library needed in order to use voice")
         )
         mock_adapter.get_user_voice_channel = AsyncMock(return_value=mock_channel)
+        mock_adapter._voice_text_channels = {}
+        mock_adapter._voice_sources = {}
         event = self._make_discord_event()
         runner.adapters[event.source.platform] = mock_adapter
 
@@ -914,16 +1069,19 @@ class TestVoiceChannelCommands:
 
     @pytest.mark.asyncio
     async def test_leave_success(self, runner):
-        """Successful leave disconnects and clears voice mode."""
+        """Successful leave clears live state but preserves durable TTS mode."""
         mock_adapter = AsyncMock()
         mock_adapter.is_in_voice_channel = MagicMock(return_value=True)
         mock_adapter.leave_voice_channel = AsyncMock()
+        mock_adapter._voice_text_channels = {}
         event = self._make_discord_event("/voice leave")
         runner.adapters[event.source.platform] = mock_adapter
         runner._voice_mode["discord:123"] = "all"
+        runner._voice_channel_reply_chats.add("discord:123")
         result = await runner._handle_voice_channel_leave(event)
         assert "left" in result.lower()
-        assert runner._voice_mode["discord:123"] == "off"
+        assert runner._voice_mode["discord:123"] == "all"
+        assert "discord:123" not in runner._voice_channel_reply_chats
         mock_adapter.leave_voice_channel.assert_called_once_with(111)
 
     # -- _handle_voice_channel_input --
@@ -1426,8 +1584,8 @@ class TestCallbackWiringOrder:
         )
 
     @pytest.mark.asyncio
-    async def test_join_failure_clears_callback(self, tmp_path):
-        """If join fails with exception, callback is cleaned up."""
+    async def test_join_exception_keeps_global_runner_callback(self, tmp_path):
+        """An exception must not disable other guilds' voice input."""
         runner = _make_runner(tmp_path)
 
         mock_channel = MagicMock()
@@ -1438,6 +1596,8 @@ class TestCallbackWiringOrder:
         )
         mock_adapter.get_user_voice_channel = AsyncMock(return_value=mock_channel)
         mock_adapter._voice_input_callback = None
+        mock_adapter._voice_text_channels = {}
+        mock_adapter._voice_sources = {}
 
         event = _make_event("/voice channel")
         event.raw_message = SimpleNamespace(guild_id=111, guild=None)
@@ -1445,11 +1605,11 @@ class TestCallbackWiringOrder:
 
         result = await runner._handle_voice_channel_join(event)
         assert "failed" in result.lower()
-        assert mock_adapter._voice_input_callback is None
+        assert mock_adapter._voice_input_callback == runner._handle_voice_channel_input
 
     @pytest.mark.asyncio
-    async def test_join_returns_false_clears_callback(self, tmp_path):
-        """If join returns False, callback is cleaned up."""
+    async def test_join_returns_false_keeps_global_runner_callback(self, tmp_path):
+        """If join returns False, the adapter remains wired to the runner."""
         runner = _make_runner(tmp_path)
 
         mock_channel = MagicMock()
@@ -1457,7 +1617,15 @@ class TestCallbackWiringOrder:
         mock_adapter = AsyncMock()
         mock_adapter.join_voice_channel = AsyncMock(return_value=False)
         mock_adapter.get_user_voice_channel = AsyncMock(return_value=mock_channel)
-        mock_adapter._voice_input_callback = None
+        existing_callback = MagicMock()
+        mock_adapter._voice_input_callback = existing_callback
+        mock_adapter._voice_text_channels = {}
+        previous_source = {
+            "platform": "discord",
+            "chat_id": "999",
+            "user_id": "42",
+        }
+        mock_adapter._voice_sources = {111: previous_source}
 
         event = _make_event("/voice channel")
         event.raw_message = SimpleNamespace(guild_id=111, guild=None)
@@ -1465,7 +1633,8 @@ class TestCallbackWiringOrder:
 
         result = await runner._handle_voice_channel_join(event)
         assert "failed" in result.lower()
-        assert mock_adapter._voice_input_callback is None
+        assert mock_adapter._voice_input_callback == runner._handle_voice_channel_input
+        assert mock_adapter._voice_sources[111] == previous_source
 
 
 # =====================================================================
@@ -1481,31 +1650,39 @@ class TestLeaveExceptionHandling:
 
     @pytest.mark.asyncio
     async def test_leave_exception_still_cleans_state(self, runner):
-        """If leave_voice_channel raises, voice_mode is still cleaned up."""
+        """A failed disconnect clears live state but preserves durable TTS."""
         mock_adapter = AsyncMock()
         mock_adapter.is_in_voice_channel = MagicMock(return_value=True)
         mock_adapter.leave_voice_channel = AsyncMock(
             side_effect=RuntimeError("Connection reset")
         )
-        mock_adapter._voice_input_callback = MagicMock()
+        existing_callback = MagicMock()
+        mock_adapter._voice_input_callback = existing_callback
+        mock_adapter._voice_text_channels = {}
 
         event = _make_event("/voice leave")
         event.raw_message = SimpleNamespace(guild_id=111, guild=None)
         runner.adapters[event.source.platform] = mock_adapter
         runner._voice_mode["telegram:123"] = "all"
+        runner._voice_channel_reply_chats.add("telegram:123")
+        runner._voice_channel_muted_chats.add("telegram:123")
 
         result = await runner._handle_voice_channel_leave(event)
         assert "left" in result.lower()
-        assert runner._voice_mode["telegram:123"] == "off"
-        assert mock_adapter._voice_input_callback is None
+        assert runner._voice_mode["telegram:123"] == "all"
+        assert "telegram:123" not in runner._voice_channel_reply_chats
+        assert "telegram:123" not in runner._voice_channel_muted_chats
+        assert mock_adapter._voice_input_callback is existing_callback
 
     @pytest.mark.asyncio
-    async def test_leave_clears_callback(self, runner):
-        """Normal leave also clears the voice input callback."""
+    async def test_leave_preserves_adapter_wide_callback(self, runner):
+        """Leaving one guild must not disable other guilds' voice input."""
         mock_adapter = AsyncMock()
         mock_adapter.is_in_voice_channel = MagicMock(return_value=True)
         mock_adapter.leave_voice_channel = AsyncMock()
-        mock_adapter._voice_input_callback = MagicMock()
+        existing_callback = MagicMock()
+        mock_adapter._voice_input_callback = existing_callback
+        mock_adapter._voice_text_channels = {}
 
         event = _make_event("/voice leave")
         event.raw_message = SimpleNamespace(guild_id=111, guild=None)
@@ -1513,7 +1690,31 @@ class TestLeaveExceptionHandling:
         runner._voice_mode["telegram:123"] = "all"
 
         await runner._handle_voice_channel_leave(event)
-        assert mock_adapter._voice_input_callback is None
+        assert mock_adapter._voice_input_callback is existing_callback
+
+    @pytest.mark.asyncio
+    async def test_leave_from_other_text_channel_cleans_bound_channel(self, runner):
+        mock_adapter = AsyncMock()
+        mock_adapter.is_in_voice_channel = MagicMock(return_value=True)
+        mock_adapter.leave_voice_channel = AsyncMock()
+        mock_adapter._voice_input_callback = MagicMock()
+        mock_adapter._voice_text_channels = {111: 999}
+        mock_adapter._auto_tts_enabled_chats = set()
+        mock_adapter._auto_tts_disabled_chats = {"999"}
+
+        event = _make_event("/voice leave")
+        event.raw_message = SimpleNamespace(guild_id=111, guild=None)
+        runner.adapters[event.source.platform] = mock_adapter
+        runner._voice_mode["telegram:999"] = "voice_only"
+        runner._voice_channel_reply_chats.add("telegram:999")
+        runner._voice_channel_muted_chats.add("telegram:999")
+
+        await runner._handle_voice_channel_leave(event)
+
+        assert "telegram:999" not in runner._voice_channel_reply_chats
+        assert "telegram:999" not in runner._voice_channel_muted_chats
+        assert "999" in mock_adapter._auto_tts_enabled_chats
+        assert "999" not in mock_adapter._auto_tts_disabled_chats
 
 
 # =====================================================================
@@ -1954,15 +2155,16 @@ class TestVoiceTimeoutCleansRunnerState:
             "_on_voice_disconnect must be called with chat_id on timeout"
 
     @pytest.mark.asyncio
-    async def test_runner_cleanup_method_removes_voice_mode(self, tmp_path):
-        """_handle_voice_timeout_cleanup removes voice_mode for chat."""
+    async def test_runner_cleanup_preserves_durable_voice_mode(self, tmp_path):
+        """Timeout clears connection state without destroying TTS preference."""
         runner = _make_runner(tmp_path)
         runner._voice_mode["discord:999"] = "all"
+        runner._voice_channel_reply_chats.add("discord:999")
 
         runner._handle_voice_timeout_cleanup("999")
 
-        assert runner._voice_mode["discord:999"] == "off", \
-            "voice_mode must persist explicit off state after timeout cleanup"
+        assert runner._voice_mode["discord:999"] == "all"
+        assert "discord:999" not in runner._voice_channel_reply_chats
 
     @pytest.mark.asyncio
     async def test_timeout_without_callback_does_not_crash(self, adapter):

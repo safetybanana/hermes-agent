@@ -2596,18 +2596,22 @@ class GatewaySlashCommandsMixin:
 
         if args in {"on", "enable"}:
             self._voice_mode[voice_key] = "voice_only"
+            getattr(self, "_voice_channel_muted_chats", set()).discard(voice_key)
             self._save_voice_modes()
             if adapter:
                 self._set_adapter_auto_tts_enabled(adapter, chat_id, enabled=True)
             return t("gateway.voice.enabled_voice_only")
         elif args in {"off", "disable"}:
             self._voice_mode[voice_key] = "off"
+            if voice_key in getattr(self, "_voice_channel_reply_chats", set()):
+                self._voice_channel_muted_chats.add(voice_key)
             self._save_voice_modes()
             if adapter:
                 self._set_adapter_auto_tts_disabled(adapter, chat_id, disabled=True)
             return t("gateway.voice.disabled_text")
         elif args == "tts":
             self._voice_mode[voice_key] = "all"
+            getattr(self, "_voice_channel_muted_chats", set()).discard(voice_key)
             self._save_voice_modes()
             if adapter:
                 self._set_adapter_auto_tts_enabled(adapter, chat_id, enabled=True)
@@ -2617,7 +2621,7 @@ class GatewaySlashCommandsMixin:
         elif args == "leave":
             return await self._handle_voice_channel_leave(event)
         elif args == "status":
-            mode = self._voice_mode.get(voice_key, "off")
+            mode = self._effective_voice_mode(platform, chat_id)
             labels = {
                 "off": t("gateway.voice.label_off"),
                 "voice_only": t("gateway.voice.label_voice_only"),
@@ -2641,15 +2645,18 @@ class GatewaySlashCommandsMixin:
             return t("gateway.voice.status_mode", label=labels.get(mode, mode))
         else:
             # Toggle: off → on, on/all → off
-            current = self._voice_mode.get(voice_key, "off")
+            current = self._effective_voice_mode(platform, chat_id)
             if current == "off":
                 self._voice_mode[voice_key] = "voice_only"
+                getattr(self, "_voice_channel_muted_chats", set()).discard(voice_key)
                 self._save_voice_modes()
                 if adapter:
                     self._set_adapter_auto_tts_enabled(adapter, chat_id, enabled=True)
                 toggle_line = t("gateway.voice.enabled_short")
             else:
                 self._voice_mode[voice_key] = "off"
+                if voice_key in getattr(self, "_voice_channel_reply_chats", set()):
+                    self._voice_channel_muted_chats.add(voice_key)
                 self._save_voice_modes()
                 if adapter:
                     self._set_adapter_auto_tts_disabled(adapter, chat_id, disabled=True)

@@ -239,6 +239,42 @@ class TestRealNaClDecrypt:
         assert user_id == 42
         assert len(pcm) > 0
 
+    def test_realtime_infers_sole_allowed_user_when_speaking_event_was_missed(self):
+        """A late receiver still streams the first decoded frame to Realtime."""
+        key = _make_secret_key()
+        callback = MagicMock()
+        member = SimpleNamespace(id=42)
+        receiver = _make_voice_receiver(
+            key,
+            allowed_user_ids={"42"},
+            members=[member],
+            pcm_frame_callback=callback,
+        )
+
+        packet = _build_encrypted_rtp_packet(key, b'\xf8\xff\xfe', ssrc=100)
+        receiver._on_packet(packet)
+
+        callback.assert_called_once()
+        assert callback.call_args.args[0] == 42
+        assert receiver._ssrc_to_user[100] == 42
+
+    def test_realtime_does_not_infer_owner_when_other_member_is_present(self):
+        """Unknown SSRC is dropped when another possible speaker is present."""
+        key = _make_secret_key()
+        callback = MagicMock()
+        receiver = _make_voice_receiver(
+            key,
+            allowed_user_ids={"42"},
+            members=[SimpleNamespace(id=42), SimpleNamespace(id=99)],
+            pcm_frame_callback=callback,
+        )
+
+        packet = _build_encrypted_rtp_packet(key, b'\xf8\xff\xfe', ssrc=100)
+        receiver._on_packet(packet)
+
+        callback.assert_not_called()
+        assert 100 not in receiver._ssrc_to_user
+
     def test_different_ssrcs_separate_buffers(self):
         """Packets from different SSRCs → separate buffers."""
         key = _make_secret_key()

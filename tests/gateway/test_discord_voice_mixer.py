@@ -34,6 +34,11 @@ import voice_mixer as vm  # noqa: E402
 # =====================================================================
 
 class TestVoiceMixerCore:
+    def test_mixer_satisfies_discord_audio_source_contract(self):
+        import discord
+
+        assert isinstance(vm.VoiceMixer(), discord.AudioSource)
+
     def test_frame_geometry_matches_discord(self):
         # 20ms @ 48kHz stereo s16 == 3840 bytes (discord.opus.Encoder.FRAME_SIZE)
         assert vm.FRAME_SIZE == 3840
@@ -204,6 +209,22 @@ class TestVoiceMixerActive:
         bare = object.__new__(DiscordAdapter)
         bare.platform = Platform.DISCORD
         assert bare.voice_mixer_active(111) is False
+
+
+class TestVoiceFxMasterSwitch:
+    def test_disabled_voice_fx_does_not_create_ambient_for_realtime_mixer(self):
+        adapter = _make_adapter({"enabled": False, "ambient_enabled": True})
+
+        assert adapter._get_ambient_pcm() is None
+
+    @pytest.mark.asyncio
+    async def test_disabled_voice_fx_does_not_play_ack(self):
+        adapter = _make_adapter({"enabled": False, "ack_enabled": True})
+        adapter._voice_mixers[111] = MagicMock()
+
+        with patch("tools.tts_tool.text_to_speech_tool") as tts:
+            assert await adapter.play_ack_in_voice(111) is False
+        tts.assert_not_called()
 
 
 class TestPlayInVoiceChannelMixerPath:

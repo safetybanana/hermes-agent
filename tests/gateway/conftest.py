@@ -125,6 +125,10 @@ def _ensure_discord_mock() -> None:
     discord_mod.ForumChannel = type("ForumChannel", (), {})
     discord_mod.Interaction = object
     discord_mod.Message = type("Message", (), {})
+    # Keep the runtime ``VoiceClient.play`` type contract testable. Production
+    # audio sources must inherit discord.AudioSource; a MagicMock here makes
+    # ``isinstance`` itself invalid and previously hid a live voice failure.
+    discord_mod.AudioSource = type("AudioSource", (), {})
 
     # Embed: accept the kwargs production code / tests use
     # (title, description, color). MagicMock auto-attributes work too,

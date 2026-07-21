@@ -3413,6 +3413,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         # Per-chat voice reply mode: "off" | "voice_only" | "all"
         self._voice_mode: Dict[str, str] = self._load_voice_modes()
+        # Discord voice-channel speech is connection-scoped, not a durable TTS
+        # preference. A restart drops the connection, so this set intentionally
+        # starts empty instead of being serialized with /voice on|tts state.
+        self._voice_channel_reply_chats: set[str] = set()
+        self._voice_channel_muted_chats: set[str] = set()
         # Recent voice transcripts per (guild,user) for duplicate suppression.
         # Protects against the same utterance being emitted twice by the voice
         # capture / STT pipeline, which otherwise produces a second delayed reply.
@@ -3536,6 +3541,27 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     def _voice_key(self, platform: Platform, chat_id: str) -> str:
         """Return a platform-namespaced key for voice mode state."""
         return f"{platform.value}:{chat_id}"
+
+    def _effective_voice_mode(self, platform: Platform, chat_id: str) -> str:
+        """Return durable TTS preference plus live voice-channel state."""
+        key = self._voice_key(platform, chat_id)
+        if key in getattr(self, "_voice_channel_reply_chats", set()):
+            if key in getattr(self, "_voice_channel_muted_chats", set()):
+                return "off"
+            return "all"
+        return self._voice_mode.get(key, "off")
+
+    def _restore_adapter_durable_voice_mode(self, adapter, platform, chat_id: str) -> None:
+        """Restore adapter TTS sets after a transient voice connection ends."""
+        key = self._voice_key(platform, chat_id)
+        mode = self._voice_mode.get(key)
+        if mode == "off":
+            self._set_adapter_auto_tts_disabled(adapter, chat_id, disabled=True)
+        elif mode in {"voice_only", "all"}:
+            self._set_adapter_auto_tts_enabled(adapter, chat_id, enabled=True)
+        else:
+            self._set_adapter_auto_tts_disabled(adapter, chat_id, disabled=False)
+            self._set_adapter_auto_tts_enabled(adapter, chat_id, enabled=False)
 
     def _load_voice_modes(self) -> Dict[str, str]:
         try:
@@ -12156,6 +12182,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # ride the current user message via the api_content sidecar instead
         # (staged below, consumed in run_sync → build_turn_context).
         turn_sidecar_notes: List[str] = []
+        if _realtime_handoff:
+            turn_sidecar_notes.append(
+                "[System note: This user message was spoken in a live Discord "
+                "voice channel. Your final response will be spoken verbatim. "
+                "Answer as full Mirrel, but use natural spoken prose with no "
+                "generic acknowledgement and normally one to three sentences "
+                "unless the user explicitly requests depth. Avoid markdown, "
+                "tables, raw URLs, and MEDIA directives unless essential.]"
+            )
 
         # If the previous session expired and was auto-reset, deliver a notice
         # so the agent knows this is a fresh conversation (not an intentional /reset).
@@ -14225,7 +14260,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         return None
 
 
-    async def _handle_voice_channel_join(self, event: MessageEvent) -> str:
+    async def _handle_voice_channel_join(
+        self,
+        event: MessageEvent,
+        *,
+        _binding_locked: bool = False,
+    ) -> str:
         """Join the user's current Discord voice channel."""
         adapter = self._adapter_for_source(event.source)
         if not hasattr(adapter, "join_voice_channel"):
@@ -14234,6 +14274,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         guild_id = self._get_guild_id(event)
         if not guild_id:
             return "This command only works in a Discord server."
+
+        if not _binding_locked:
+            binding_locks = getattr(self, "_voice_binding_locks", None)
+            if not isinstance(binding_locks, dict):
+                binding_locks = {}
+                self._voice_binding_locks = binding_locks
+            binding_lock = binding_locks.setdefault(guild_id, asyncio.Lock())
+            async with binding_lock:
+                return await self._handle_voice_channel_join(
+                    event,
+                    _binding_locked=True,
+                )
 
         voice_channel = await adapter.get_user_voice_channel(
             guild_id, event.source.user_id
@@ -14247,29 +14299,27 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             adapter._voice_input_callback = self._handle_voice_channel_input
         if hasattr(adapter, "_on_voice_disconnect"):
             adapter._on_voice_disconnect = self._handle_voice_timeout_cleanup
-        if hasattr(adapter, "_realtime_tool_callback"):
-            adapter._realtime_tool_callback = self._handle_realtime_tool_call
+        if hasattr(adapter, "_realtime_turn_callback"):
+            adapter._realtime_turn_callback = self._handle_realtime_turn
         if hasattr(adapter, "_realtime_transcript_callback"):
             adapter._realtime_transcript_callback = self._handle_realtime_transcript
         # Let the adapter's inactivity timer see the live voice-reply mode so it
         # doesn't disconnect a deliberately text-only (/voice off) session.
         if hasattr(adapter, "_voice_mode_getter"):
-            adapter._voice_mode_getter = lambda chat_id: self._voice_mode.get(
-                self._voice_key(Platform.DISCORD, str(chat_id)), "off"
+            adapter._voice_mode_getter = lambda chat_id: self._effective_voice_mode(
+                Platform.DISCORD, str(chat_id)
             )
 
-        # Realtime setup happens inside join_voice_channel; bind its authoritative
-        # text/session source before joining so an immediate tool handoff cannot
-        # race the post-connect bookkeeping below.
-        if hasattr(adapter, "_voice_sources"):
-            adapter._voice_sources[guild_id] = event.source.to_dict()
+        previous_text_chat_id = getattr(adapter, "_voice_text_channels", {}).get(guild_id)
+        realtime_source = event.source.to_dict()
         try:
             success = await adapter.join_voice_channel(
-                voice_channel, realtime_user_id=event.source.user_id
+                voice_channel,
+                realtime_user_id=event.source.user_id,
+                realtime_source=realtime_source,
             )
         except Exception as e:
             logger.warning("Failed to join voice channel: %s", e)
-            adapter._voice_input_callback = None
             err_lower = str(e).lower()
             if "pynacl" in err_lower or "nacl" in err_lower or "davey" in err_lower:
                 return (
@@ -14279,31 +14329,54 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return f"Failed to join voice channel: {e}"
 
         if success:
+            if previous_text_chat_id is not None:
+                previous_key = self._voice_key(
+                    event.source.platform, str(previous_text_chat_id)
+                )
+                self._voice_channel_reply_chats.discard(previous_key)
+                self._voice_channel_muted_chats.discard(previous_key)
+                self._restore_adapter_durable_voice_mode(
+                    adapter, event.source.platform, str(previous_text_chat_id)
+                )
             adapter._voice_text_channels[guild_id] = int(event.source.chat_id)
             if hasattr(adapter, "_voice_sources"):
                 adapter._voice_sources[guild_id] = event.source.to_dict()
-            self._voice_mode[self._voice_key(event.source.platform, event.source.chat_id)] = "all"
-            self._save_voice_modes()
+            self._voice_channel_reply_chats.add(
+                self._voice_key(event.source.platform, event.source.chat_id)
+            )
+            self._voice_channel_muted_chats.discard(
+                self._voice_key(event.source.platform, event.source.chat_id)
+            )
             self._set_adapter_auto_tts_enabled(adapter, event.source.chat_id, enabled=True)
             return (
                 f"Joined voice channel **{voice_channel.name}**.\n"
                 f"I'll speak my replies and listen to you. Use /voice leave to disconnect."
             )
-        # Join failed — clear callback
-        adapter._voice_input_callback = None
+        # Keep the adapter-wide callback wired for other guilds.
         return "Failed to join voice channel. Check bot permissions (Connect + Speak)."
 
-    async def _handle_realtime_tool_call(self, *, guild_id: int, request: str) -> str:
-        """Run a Realtime function request through the normal Hermes turn path.
+    async def _handle_realtime_turn(
+        self,
+        *,
+        guild_id: int,
+        request: str,
+        source_data: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Run a finalized Realtime transcript through the normal Hermes turn path.
 
         Calling ``_handle_message`` directly intentionally avoids BasePlatformAdapter's
         outbound delivery wrapper while retaining authorization, active-run guards,
         session resolution, turn leases, transcript persistence, approvals, and tools.
         The event marker suppresses streaming/TTS/progress side effects; the returned
-        final text goes back to OpenAI as the function result.
+        final text goes back to OpenAI solely for speech rendering.
         """
         adapter = self.adapters.get(Platform.DISCORD)
-        source_data = getattr(adapter, "_voice_sources", {}).get(guild_id) if adapter else None
+        if source_data is None:
+            source_data = (
+                getattr(adapter, "_voice_sources", {}).get(guild_id)
+                if adapter
+                else None
+            )
         if not source_data:
             return "Realtime voice is not bound to an authoritative Hermes session."
         source = SessionSource.from_dict(source_data)
@@ -14347,7 +14420,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             {"role": role, "content": transcript},
         )
 
-    async def _handle_voice_channel_leave(self, event: MessageEvent) -> str:
+    async def _handle_voice_channel_leave(
+        self,
+        event: MessageEvent,
+        *,
+        _binding_locked: bool = False,
+    ) -> str:
         """Leave the Discord voice channel."""
         adapter = self._adapter_for_source(event.source)
         guild_id = self._get_guild_id(event)
@@ -14355,19 +14433,37 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if not guild_id or not hasattr(adapter, "leave_voice_channel"):
             return "Not in a voice channel."
 
+        if not _binding_locked:
+            binding_locks = getattr(self, "_voice_binding_locks", None)
+            if not isinstance(binding_locks, dict):
+                binding_locks = {}
+                self._voice_binding_locks = binding_locks
+            binding_lock = binding_locks.setdefault(guild_id, asyncio.Lock())
+            async with binding_lock:
+                return await self._handle_voice_channel_leave(
+                    event,
+                    _binding_locked=True,
+                )
+
         if not hasattr(adapter, "is_in_voice_channel") or not adapter.is_in_voice_channel(guild_id):
             return "Not in a voice channel."
 
+        bound_text_chat_id = getattr(adapter, "_voice_text_channels", {}).get(guild_id)
         try:
             await adapter.leave_voice_channel(guild_id)
         except Exception as e:
             logger.warning("Error leaving voice channel: %s", e)
         # Always clean up state even if leave raised an exception
-        self._voice_mode[self._voice_key(event.source.platform, event.source.chat_id)] = "off"
-        self._save_voice_modes()
-        self._set_adapter_auto_tts_disabled(adapter, event.source.chat_id, disabled=True)
-        if hasattr(adapter, "_voice_input_callback"):
-            adapter._voice_input_callback = None
+        cleanup_chat_ids = {str(event.source.chat_id)}
+        if bound_text_chat_id is not None:
+            cleanup_chat_ids.add(str(bound_text_chat_id))
+        for cleanup_chat_id in cleanup_chat_ids:
+            voice_key = self._voice_key(event.source.platform, cleanup_chat_id)
+            self._voice_channel_reply_chats.discard(voice_key)
+            self._voice_channel_muted_chats.discard(voice_key)
+            self._restore_adapter_durable_voice_mode(
+                adapter, event.source.platform, cleanup_chat_id
+            )
         return "Left voice channel."
 
     def _handle_voice_timeout_cleanup(self, chat_id: str) -> None:
@@ -14375,10 +14471,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         Cleans up runner-side voice_mode state that the adapter cannot reach.
         """
-        self._voice_mode[self._voice_key(Platform.DISCORD, chat_id)] = "off"
-        self._save_voice_modes()
+        voice_key = self._voice_key(Platform.DISCORD, chat_id)
+        self._voice_channel_reply_chats.discard(voice_key)
+        self._voice_channel_muted_chats.discard(voice_key)
         adapter = self.adapters.get(Platform.DISCORD)
-        self._set_adapter_auto_tts_disabled(adapter, chat_id, disabled=True)
+        self._restore_adapter_durable_voice_mode(adapter, Platform.DISCORD, chat_id)
 
     def _is_duplicate_voice_transcript(self, guild_id: int, user_id: int, transcript: str) -> bool:
         """Suppress repeated STT outputs for the same recent utterance.
@@ -14422,7 +14519,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         return False
 
     async def _handle_voice_channel_input(
-        self, guild_id: int, user_id: int, transcript: str
+        self,
+        guild_id: int,
+        user_id: int,
+        transcript: str,
+        *,
+        source_data: Optional[Dict[str, Any]] = None,
     ):
         """Handle transcribed voice from a user in a voice channel.
 
@@ -14433,13 +14535,22 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if not adapter:
             return
 
-        text_ch_id = adapter._voice_text_channels.get(guild_id)
+        text_ch_id = (
+            source_data.get("chat_id")
+            if source_data
+            else adapter._voice_text_channels.get(guild_id)
+        )
         if not text_ch_id:
+            return
+        try:
+            text_ch_id = int(text_ch_id)
+        except (TypeError, ValueError):
             return
 
         # Build source — reuse the linked text channel's metadata when available
         # so voice input shares the same session as the bound text conversation.
-        source_data = getattr(adapter, "_voice_sources", {}).get(guild_id)
+        if source_data is None:
+            source_data = getattr(adapter, "_voice_sources", {}).get(guild_id)
         if source_data:
             source = SessionSource.from_dict(source_data)
             source.user_id = str(user_id)
@@ -14513,7 +14624,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return False
 
         chat_id = event.source.chat_id
-        voice_mode = self._voice_mode.get(self._voice_key(event.source.platform, chat_id), "off")
+        voice_mode = self._effective_voice_mode(event.source.platform, chat_id)
         is_voice_input = (event.message_type == MessageType.VOICE)
 
         should = (

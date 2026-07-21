@@ -37,7 +37,7 @@ async def test_agent_wrapper_forwards_realtime_handoff_state():
 
 
 @pytest.mark.asyncio
-async def test_realtime_tool_handoff_reuses_voice_source_and_marks_turn_silent():
+async def test_realtime_turn_handoff_reuses_voice_source_and_marks_turn_silent():
     from gateway.config import Platform
     from gateway.run import GatewayRunner
     from gateway.session import SessionSource
@@ -56,7 +56,7 @@ async def test_realtime_tool_handoff_reuses_voice_source_and_marks_turn_silent()
     runner._is_user_authorized = MagicMock(return_value=True)
     runner._handle_message = AsyncMock(return_value="Verified full-agent result")
 
-    result = await runner._handle_realtime_tool_call(
+    result = await runner._handle_realtime_turn(
         guild_id=77,
         request="Check the live gateway state.",
     )
@@ -74,7 +74,7 @@ async def test_realtime_tool_handoff_reuses_voice_source_and_marks_turn_silent()
 
 
 @pytest.mark.asyncio
-async def test_realtime_tool_handoff_fails_closed_without_bound_source():
+async def test_realtime_turn_handoff_fails_closed_without_bound_source():
     from gateway.config import Platform
     from gateway.run import GatewayRunner
 
@@ -82,7 +82,7 @@ async def test_realtime_tool_handoff_fails_closed_without_bound_source():
     runner.adapters = {Platform.DISCORD: SimpleNamespace(_voice_sources={})}
     runner._handle_message = AsyncMock()
 
-    result = await runner._handle_realtime_tool_call(guild_id=77, request="Do it")
+    result = await runner._handle_realtime_turn(guild_id=77, request="Do it")
 
     assert "not bound" in result.lower()
     runner._handle_message.assert_not_awaited()
