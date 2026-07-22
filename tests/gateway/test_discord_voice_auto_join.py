@@ -50,6 +50,19 @@ def _fixture():
     adapter._voice_text_channels = {}
     adapter._allowed_user_ids = {"100"}
     adapter._is_allowed_user = MagicMock(return_value=True)
+    adapter._realtime_voice_cfg = SimpleNamespace(enabled=True)
+    adapter._voice_input_callback = None
+    adapter._on_voice_disconnect = None
+    adapter._realtime_turn_callback = None
+    adapter._realtime_transcript_callback = None
+    adapter._voice_mode_getter = None
+    adapter.gateway_runner = SimpleNamespace(
+        _handle_voice_channel_input=AsyncMock(),
+        _handle_voice_timeout_cleanup=AsyncMock(),
+        _handle_realtime_turn=AsyncMock(),
+        _handle_realtime_transcript=AsyncMock(),
+        _effective_voice_mode=MagicMock(return_value="bidi"),
+    )
     adapter.join_voice_channel = AsyncMock(return_value=True)
     before = SimpleNamespace(channel=None)
     after = SimpleNamespace(channel=voice)
@@ -153,6 +166,7 @@ def test_yaml_bridge_accepts_registry_extra_shape():
 @pytest.mark.asyncio
 async def test_allowed_user_join_binds_source_and_connects():
     adapter, member, before, after, voice, _text = _fixture()
+    runner = adapter.gateway_runner
 
     assert await adapter._maybe_auto_join_voice(member, before, after) is True
 
@@ -173,6 +187,21 @@ async def test_allowed_user_join_binds_source_and_connects():
     assert source["scope_id"] == "77"
     assert source["guild_id"] == "77"
     assert source["role_authorized"] is False
+    assert adapter._realtime_turn_callback is runner._handle_realtime_turn
+    assert adapter._voice_input_callback is runner._handle_voice_channel_input
+    assert adapter._voice_mode_getter("300") == "bidi"
+    runner._effective_voice_mode.assert_called_once_with(
+        discord_adapter.Platform.DISCORD, "300"
+    )
+
+
+@pytest.mark.asyncio
+async def test_auto_join_fails_closed_without_gateway_voice_bridge():
+    adapter, member, before, after, _voice, _text = _fixture()
+    adapter.gateway_runner = None
+
+    assert await adapter._maybe_auto_join_voice(member, before, after) is False
+    adapter.join_voice_channel.assert_not_awaited()
 
 
 

@@ -1107,6 +1107,32 @@ class DiscordAdapter(BasePlatformAdapter):
             "text_channel_id": text_channel_id,
         }
 
+    def _wire_gateway_voice_callbacks(self) -> bool:
+        """Bind auto-joined voice sessions to the full GatewayRunner bridge."""
+        runner = getattr(self, "gateway_runner", None)
+        if runner is None:
+            return False
+        bindings = {
+            "_voice_input_callback": "_handle_voice_channel_input",
+            "_on_voice_disconnect": "_handle_voice_timeout_cleanup",
+            "_realtime_turn_callback": "_handle_realtime_turn",
+            "_realtime_transcript_callback": "_handle_realtime_transcript",
+        }
+        for adapter_attr, runner_attr in bindings.items():
+            callback = getattr(runner, runner_attr, None)
+            if callable(callback):
+                setattr(self, adapter_attr, callback)
+        mode_getter = getattr(runner, "_effective_voice_mode", None)
+        if callable(mode_getter):
+            self._voice_mode_getter = lambda chat_id: mode_getter(
+                Platform.DISCORD, str(chat_id)
+            )
+        realtime_enabled = bool(
+            getattr(getattr(self, "_realtime_voice_cfg", None), "enabled", False)
+        )
+        required_attr = "_realtime_turn_callback" if realtime_enabled else "_voice_input_callback"
+        return callable(getattr(self, required_attr, None))
+
     async def _maybe_auto_join_voice(self, member: Any, before: Any, after: Any) -> bool:
         """Join an explicitly approved user's explicitly approved voice channel."""
         cfg = getattr(self, "_voice_auto_join_cfg", {})
@@ -1127,6 +1153,11 @@ class DiscordAdapter(BasePlatformAdapter):
 
         guild = getattr(member, "guild", None)
         if guild is None or not self._is_allowed_user(user_id, author=member, guild=guild):
+            return False
+        if not self._wire_gateway_voice_callbacks():
+            logger.warning(
+                "Discord voice auto-join skipped: full GatewayRunner voice bridge is unavailable"
+            )
             return False
 
         text_channel_id = cfg["text_channel_id"]
