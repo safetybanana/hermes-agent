@@ -68,6 +68,43 @@ _DISCORD_NONCONVERSATIONAL_METADATA_KEYS = frozenset({
     "non_conversational",
     "non_conversational_history",
 })
+
+
+def _normalize_discord_snowflake(value: Any) -> Optional[str]:
+    """Return a canonical positive Discord snowflake string, or ``None``."""
+    if isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text.isdigit():
+        return None
+    try:
+        if int(text) <= 0:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return text
+
+
+def _normalize_discord_snowflake_list(value: Any) -> set[str]:
+    """Normalize Discord IDs from YAML or the CLI's one-item canonical form."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return set()
+    if isinstance(value, int) and not isinstance(value, bool):
+        value = [value]
+    if not isinstance(value, (list, tuple, set)):
+        return set()
+    normalized_values: set[str] = set()
+    for item in value:
+        normalized = _normalize_discord_snowflake(item)
+        if normalized is None:
+            return set()
+        normalized_values.add(normalized)
+    return normalized_values
+
+
 # Upgrade-bridge fallback only. The primary mechanism is the persisted
 # non-conversational message-ID set populated from explicitly marked sends
 # (metadata["non_conversational"]). These regexes exist solely to recognize
@@ -911,6 +948,8 @@ class DiscordAdapter(BasePlatformAdapter):
         # Voice channel state (per-guild)
         self._voice_clients: Dict[int, Any] = {}  # guild_id -> VoiceClient
         self._voice_locks: Dict[int, asyncio.Lock] = {}  # guild_id -> serialize join/leave
+        self._voice_auto_join_pending: set[int] = set()
+        self._voice_auto_join_cfg = self._load_voice_auto_join_config()
         # Text batching: merge rapid successive messages (Telegram-style)
         self._text_batch_delay_seconds = env_float("HERMES_DISCORD_TEXT_BATCH_DELAY_SECONDS", 0.6)
         self._text_batch_split_delay_seconds = env_float("HERMES_DISCORD_TEXT_BATCH_SPLIT_DELAY_SECONDS", 2.0)
@@ -1048,6 +1087,139 @@ class DiscordAdapter(BasePlatformAdapter):
             return int(value)
         except (TypeError, ValueError):
             return 0
+
+    def _load_voice_auto_join_config(self) -> Dict[str, Any]:
+        """Load the fail-closed Discord voice auto-join configuration."""
+        extra = self.config.extra if isinstance(getattr(self.config, "extra", None), dict) else {}
+        raw = extra.get("auto_join")
+        if not isinstance(raw, dict):
+            raw = {}
+        enabled = raw.get("enabled") is True
+        user_ids = _normalize_discord_snowflake_list(raw.get("user_ids"))
+        voice_channel_ids = _normalize_discord_snowflake_list(raw.get("voice_channel_ids"))
+        text_channel_id = _normalize_discord_snowflake(raw.get("text_channel_id"))
+        if not (enabled and user_ids and voice_channel_ids and text_channel_id):
+            enabled = False
+        return {
+            "enabled": enabled,
+            "user_ids": user_ids,
+            "voice_channel_ids": voice_channel_ids,
+            "text_channel_id": text_channel_id,
+        }
+
+    async def _maybe_auto_join_voice(self, member: Any, before: Any, after: Any) -> bool:
+        """Join an explicitly approved user's explicitly approved voice channel."""
+        cfg = getattr(self, "_voice_auto_join_cfg", {})
+        if not cfg.get("enabled") or not self._client:
+            return False
+        if member == getattr(self._client, "user", None) or getattr(member, "bot", False):
+            return False
+
+        before_channel = getattr(before, "channel", None)
+        after_channel = getattr(after, "channel", None)
+        if after_channel is None or before_channel == after_channel:
+            return False
+
+        user_id = _normalize_discord_snowflake(getattr(member, "id", None))
+        voice_channel_id = _normalize_discord_snowflake(getattr(after_channel, "id", None))
+        if user_id not in cfg["user_ids"] or voice_channel_id not in cfg["voice_channel_ids"]:
+            return False
+
+        guild = getattr(member, "guild", None)
+        if guild is None or not self._is_allowed_user(user_id, author=member, guild=guild):
+            return False
+
+        text_channel_id = cfg["text_channel_id"]
+        try:
+            text_channel = self._client.get_channel(int(text_channel_id))
+        except (TypeError, ValueError):
+            return False
+        if text_channel is None:
+            logger.warning(
+                "Discord voice auto-join skipped: linked text channel %s was not found",
+                text_channel_id,
+            )
+            return False
+        channel_type = getattr(text_channel, "type", None)
+        channel_type_name = str(getattr(channel_type, "name", channel_type)).lower()
+        if channel_type_name not in {"text", "news"}:
+            logger.warning(
+                "Discord voice auto-join skipped: linked channel %s is not a guild text channel",
+                text_channel_id,
+            )
+            return False
+        text_guild = getattr(text_channel, "guild", None)
+        voice_guild = getattr(after_channel, "guild", None)
+        guild_id = _normalize_discord_snowflake(getattr(guild, "id", None))
+        if (
+            guild_id is None
+            or _normalize_discord_snowflake(getattr(text_guild, "id", None)) != guild_id
+            or _normalize_discord_snowflake(getattr(voice_guild, "id", None)) != guild_id
+        ):
+            logger.warning(
+                "Discord voice auto-join skipped: voice and text channels are not in the user's guild"
+            )
+            return False
+
+        existing = self._voice_clients.get(int(guild_id))
+        if (
+            existing is not None
+            and existing.is_connected()
+            and _normalize_discord_snowflake(
+                getattr(getattr(existing, "channel", None), "id", None)
+            ) == voice_channel_id
+        ):
+            return False
+
+        allowed_roles = getattr(self, "_allowed_role_ids", set())
+        member_roles = getattr(member, "roles", None) or []
+        role_authorized = bool(
+            allowed_roles
+            and any(getattr(role, "id", None) in allowed_roles for role in member_roles)
+        )
+        text_name = getattr(text_channel, "name", str(text_channel_id))
+        guild_name = getattr(guild, "name", None)
+        chat_name = f"{guild_name} / #{text_name}" if guild_name else text_name
+        source_obj = self.build_source(
+            chat_id=text_channel_id,
+            chat_name=chat_name,
+            chat_type="group",
+            user_id=user_id,
+            user_name=getattr(member, "display_name", None) or getattr(member, "name", None),
+            chat_topic=getattr(text_channel, "topic", None),
+            scope_id=guild_id,
+            guild_id=guild_id,
+            role_authorized=role_authorized,
+        )
+        source = source_obj.to_dict()
+        source["role_authorized"] = role_authorized
+
+        numeric_guild_id = int(guild_id)
+        pending_key = numeric_guild_id
+        pending = getattr(self, "_voice_auto_join_pending", None)
+        if pending is None:
+            pending = self._voice_auto_join_pending = set()
+        if pending_key in pending:
+            return False
+        pending.add(pending_key)
+        try:
+            joined = await self.join_voice_channel(
+                after_channel,
+                realtime_user_id=user_id,
+                realtime_source=source,
+                expected_voice_member=member,
+                linked_text_channel_id=int(text_channel_id),
+            )
+        except Exception:
+            logger.exception(
+                "Discord voice auto-join failed for user %s and channel %s",
+                user_id,
+                voice_channel_id,
+            )
+            joined = False
+        finally:
+            pending.discard(pending_key)
+        return bool(joined)
 
     def _handle_bot_task_done(self, task: asyncio.Task) -> None:
         """Surface post-startup discord.py task exits to the gateway supervisor.
@@ -1251,6 +1423,10 @@ class DiscordAdapter(BasePlatformAdapter):
             @self._client.event
             async def on_voice_state_update(member, before, after):
                 """Track voice channel join/leave events."""
+                try:
+                    await adapter_self._maybe_auto_join_voice(member, before, after)
+                except Exception:
+                    logger.exception("Discord voice auto-join event handling failed")
                 # Only track channels where the bot is connected
                 bot_guild_ids = set(adapter_self._voice_clients.keys())
                 if not bot_guild_ids:
@@ -4140,6 +4316,8 @@ class DiscordAdapter(BasePlatformAdapter):
         *,
         realtime_user_id: Optional[str] = None,
         realtime_source: Optional[Dict[str, Any]] = None,
+        expected_voice_member: Optional[Any] = None,
+        linked_text_channel_id: Optional[int] = None,
     ) -> bool:
         """Join a Discord voice channel. Returns True on success."""
         if not self._client or not DISCORD_AVAILABLE:
@@ -4150,12 +4328,22 @@ class DiscordAdapter(BasePlatformAdapter):
         )
 
         def _publish_realtime_binding() -> None:
+            if linked_text_channel_id is not None:
+                self._voice_text_channels[guild_id] = int(linked_text_channel_id)
             if realtime_user_id is not None:
                 self._realtime_voice_user_ids[guild_id] = str(realtime_user_id)
             if realtime_source is not None:
                 self._voice_sources[guild_id] = copy.deepcopy(realtime_source)
 
         async with self._voice_locks.setdefault(guild_id, asyncio.Lock()):
+            if expected_voice_member is not None:
+                current_channel = getattr(
+                    getattr(expected_voice_member, "voice", None), "channel", None
+                )
+                if _normalize_discord_snowflake(getattr(current_channel, "id", None)) != str(
+                    channel.id
+                ):
+                    return False
             # Already connected in this guild?
             existing = self._voice_clients.get(guild_id)
             if existing and existing.is_connected():
@@ -9802,6 +9990,9 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
             candidate_extra = discord_platform_cfg.get("extra")
             if isinstance(candidate_extra, dict):
                 platform_extra_cfg = candidate_extra
+    direct_extra_cfg = discord_cfg.get("extra")
+    if not isinstance(direct_extra_cfg, dict):
+        direct_extra_cfg = {}
     allowed_users_cfg = (
         discord_cfg["allow_from"] if "allow_from" in discord_cfg
         else platform_extra_cfg.get("allow_from")
@@ -9826,6 +10017,13 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
     if "reactions" in discord_cfg and not os.getenv("DISCORD_REACTIONS"):
         os.environ["DISCORD_REACTIONS"] = str(discord_cfg["reactions"]).lower()
     seeded_extra = {}
+    auto_join_cfg = (
+        discord_cfg.get("auto_join")
+        if "auto_join" in discord_cfg
+        else direct_extra_cfg.get("auto_join", platform_extra_cfg.get("auto_join"))
+    )
+    if isinstance(auto_join_cfg, dict):
+        seeded_extra["auto_join"] = copy.deepcopy(auto_join_cfg)
     backfill_cfg = discord_cfg.get("missed_message_backfill")
     if isinstance(backfill_cfg, dict):
         seeded_extra["missed_message_backfill"] = dict(backfill_cfg)

@@ -734,6 +734,23 @@ For the full setup and operational guide, see:
 - [Voice Mode](/user-guide/features/voice-mode)
 - [Use Voice Mode with Hermes](/guides/use-voice-mode-with-hermes)
 
+### Opt-in voice channel auto-join
+
+Hermes can automatically join when a specific authorized user enters a specific voice channel. This is **off by default** and fails closed unless every required field is present:
+
+```yaml
+discord:
+  auto_join:
+    enabled: true
+    user_ids:
+      - "123456789012345678"       # explicit Discord user IDs only
+    voice_channel_ids:
+      - "234567890123456789"       # explicit voice channel IDs only
+    text_channel_id: "345678901234567890"  # session/transcript channel
+```
+
+The user must appear in both `auto_join.user_ids` and the normal Discord authorization policy (`discord.allow_from`, `DISCORD_ALLOWED_USERS`, or an allowed role). Open or wildcard access never expands the auto-join list. Every allowlist entry must be a positive numeric Discord ID; a malformed entry disables auto-join instead of partially enabling it. The configured destination must be a text or announcement channel in the same server as the voice channel and user. Hermes silently ignores other users, channels, leaves, stale events, and duplicate voice-state events. The bot account needs Discord **Connect**, **Speak**, **View Channel**, and **Read Message History** permissions for the configured channels.
+
 ### Voice Channel Audio Effects (ambient + verbal acks)
 
 When the bot is in a voice channel, you can give it a more conversational feel: a short verbal acknowledgement ("let me look into that") before it starts working, and a subtle ambient "thinking" bed that plays underneath while tools run — the speech ducks the ambient down and swells it back when finished, similar to Grok voice mode.
