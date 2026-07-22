@@ -749,7 +749,7 @@ discord:
     text_channel_id: "345678901234567890"  # session/transcript channel
 ```
 
-The user must appear in both `auto_join.user_ids` and the normal Discord authorization policy (`discord.allow_from`, `DISCORD_ALLOWED_USERS`, or an allowed role). Open or wildcard access never expands the auto-join list. Every allowlist entry must be a positive numeric Discord ID; a malformed entry disables auto-join instead of partially enabling it. The configured destination must be a text or announcement channel in the same server as the voice channel and user. Hermes silently ignores other users, channels, leaves, stale events, and duplicate voice-state events. The bot account needs Discord **Connect**, **Speak**, **View Channel**, and **Read Message History** permissions for the configured channels.
+The user must appear in both `auto_join.user_ids` and the normal Discord authorization policy (`discord.allow_from`, `DISCORD_ALLOWED_USERS`, or an allowed role). Open or wildcard access never expands the auto-join list. Every allowlist entry must be a positive numeric Discord ID; a malformed entry disables auto-join instead of partially enabling it. The configured destination must be a text or announcement channel in the same server as the voice channel and user. Hermes silently ignores other users, unapproved channels, stale events, and duplicate voice-state events. When the user who triggered an automatic join leaves or moves out of that voice channel, Hermes disconnects; manually joined voice sessions are unaffected. The bot account needs Discord **Connect**, **Speak**, **View Channel**, and **Read Message History** permissions for the configured channels.
 
 ### Voice Channel Audio Effects (ambient + verbal acks)
 

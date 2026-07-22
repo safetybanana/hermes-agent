@@ -48,6 +48,7 @@ def _fixture():
     adapter._client = SimpleNamespace(user=object(), get_channel=lambda channel_id: text)
     adapter._voice_clients = {}
     adapter._voice_text_channels = {}
+    adapter._voice_auto_join_sessions = {}
     adapter._allowed_user_ids = {"100"}
     adapter._is_allowed_user = MagicMock(return_value=True)
     adapter._realtime_voice_cfg = SimpleNamespace(enabled=True)
@@ -64,6 +65,7 @@ def _fixture():
         _effective_voice_mode=MagicMock(return_value="bidi"),
     )
     adapter.join_voice_channel = AsyncMock(return_value=True)
+    adapter.leave_voice_channel = AsyncMock()
     before = SimpleNamespace(channel=None)
     after = SimpleNamespace(channel=voice)
     return adapter, member, before, after, voice, text
@@ -177,6 +179,7 @@ async def test_allowed_user_join_binds_source_and_connects():
     assert args.kwargs["realtime_user_id"] == "100"
     assert args.kwargs["expected_voice_member"] is member
     assert args.kwargs["linked_text_channel_id"] == 300
+    assert args.kwargs["auto_join_owner_id"] == "100"
     source = args.kwargs["realtime_source"]
     assert source["platform"] == "discord"
     assert source["chat_id"] == "300"
@@ -327,6 +330,7 @@ async def test_join_publishes_text_and_realtime_bindings_together_under_lock(mon
     adapter._realtime_voice_user_ids = {}
     adapter._voice_sources = {}
     adapter._voice_text_channels = {}
+    adapter._voice_auto_join_sessions = {}
     adapter._reset_voice_timeout = MagicMock()
     source = {"platform": "discord", "chat_id": "300"}
 
@@ -337,9 +341,52 @@ async def test_join_publishes_text_and_realtime_bindings_together_under_lock(mon
         realtime_source=source,
         expected_voice_member=member,
         linked_text_channel_id=300,
+        auto_join_owner_id="100",
     )
 
     assert joined is True
     assert adapter._voice_text_channels[77] == 300
     assert adapter._realtime_voice_user_ids[77] == "100"
     assert adapter._voice_sources[77] == source
+    assert adapter._voice_auto_join_sessions[77] == ("100", "200")
+
+
+@pytest.mark.asyncio
+async def test_auto_join_owner_leave_disconnects_and_clears_tracking():
+    adapter, member, _before, _after, voice, _text = _fixture()
+    adapter._voice_auto_join_sessions[77] = ("100", "200")
+    before = SimpleNamespace(channel=voice)
+    after = SimpleNamespace(channel=None)
+
+    assert await adapter._maybe_auto_leave_voice(member, before, after) is True
+    adapter.leave_voice_channel.assert_awaited_once_with(77)
+    assert 77 not in adapter._voice_auto_join_sessions
+
+
+@pytest.mark.asyncio
+async def test_other_user_leave_does_not_disconnect_auto_joined_session():
+    adapter, member, _before, _after, voice, _text = _fixture()
+    adapter._voice_auto_join_sessions[77] = ("100", "200")
+    member.id = 999
+
+    assert await adapter._maybe_auto_leave_voice(
+        member,
+        SimpleNamespace(channel=voice),
+        SimpleNamespace(channel=None),
+    ) is False
+    adapter.leave_voice_channel.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_move_to_new_approved_channel_does_not_disconnect_after_rebind():
+    adapter, member, _before, _after, voice, _text = _fixture()
+    new_voice = SimpleNamespace(id=201, guild=member.guild, name="Other approved")
+    # Auto-join runs before auto-leave and atomically updates this tracking.
+    adapter._voice_auto_join_sessions[77] = ("100", "201")
+
+    assert await adapter._maybe_auto_leave_voice(
+        member,
+        SimpleNamespace(channel=voice),
+        SimpleNamespace(channel=new_voice),
+    ) is False
+    adapter.leave_voice_channel.assert_not_awaited()

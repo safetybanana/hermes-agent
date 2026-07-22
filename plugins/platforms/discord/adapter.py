@@ -949,6 +949,7 @@ class DiscordAdapter(BasePlatformAdapter):
         self._voice_clients: Dict[int, Any] = {}  # guild_id -> VoiceClient
         self._voice_locks: Dict[int, asyncio.Lock] = {}  # guild_id -> serialize join/leave
         self._voice_auto_join_pending: set[int] = set()
+        self._voice_auto_join_sessions: Dict[int, Tuple[str, str]] = {}
         self._voice_auto_join_cfg = self._load_voice_auto_join_config()
         # Text batching: merge rapid successive messages (Telegram-style)
         self._text_batch_delay_seconds = env_float("HERMES_DISCORD_TEXT_BATCH_DELAY_SECONDS", 0.6)
@@ -1240,6 +1241,7 @@ class DiscordAdapter(BasePlatformAdapter):
                 realtime_source=source,
                 expected_voice_member=member,
                 linked_text_channel_id=int(text_channel_id),
+                auto_join_owner_id=user_id,
             )
         except Exception:
             logger.exception(
@@ -1251,6 +1253,35 @@ class DiscordAdapter(BasePlatformAdapter):
         finally:
             pending.discard(pending_key)
         return bool(joined)
+
+    async def _maybe_auto_leave_voice(self, member: Any, before: Any, after: Any) -> bool:
+        """Leave when the owner of an auto-joined session leaves its channel."""
+        guild = getattr(member, "guild", None)
+        guild_id = getattr(guild, "id", None)
+        if guild_id is None or getattr(member, "bot", False):
+            return False
+        sessions = getattr(self, "_voice_auto_join_sessions", {})
+        tracked = sessions.get(int(guild_id))
+        if tracked is None:
+            return False
+        user_id = _normalize_discord_snowflake(getattr(member, "id", None))
+        before_channel_id = _normalize_discord_snowflake(
+            getattr(getattr(before, "channel", None), "id", None)
+        )
+        after_channel_id = _normalize_discord_snowflake(
+            getattr(getattr(after, "channel", None), "id", None)
+        )
+        tracked_user_id, tracked_channel_id = tracked
+        if user_id != tracked_user_id or before_channel_id != tracked_channel_id:
+            return False
+        if after_channel_id == tracked_channel_id:
+            return False
+        try:
+            await self.leave_voice_channel(int(guild_id))
+            return True
+        finally:
+            if sessions.get(int(guild_id)) == tracked:
+                sessions.pop(int(guild_id), None)
 
     def _handle_bot_task_done(self, task: asyncio.Task) -> None:
         """Surface post-startup discord.py task exits to the gateway supervisor.
@@ -1458,6 +1489,10 @@ class DiscordAdapter(BasePlatformAdapter):
                     await adapter_self._maybe_auto_join_voice(member, before, after)
                 except Exception:
                     logger.exception("Discord voice auto-join event handling failed")
+                try:
+                    await adapter_self._maybe_auto_leave_voice(member, before, after)
+                except Exception:
+                    logger.exception("Discord voice auto-leave event handling failed")
                 # Only track channels where the bot is connected
                 bot_guild_ids = set(adapter_self._voice_clients.keys())
                 if not bot_guild_ids:
@@ -4349,6 +4384,7 @@ class DiscordAdapter(BasePlatformAdapter):
         realtime_source: Optional[Dict[str, Any]] = None,
         expected_voice_member: Optional[Any] = None,
         linked_text_channel_id: Optional[int] = None,
+        auto_join_owner_id: Optional[str] = None,
     ) -> bool:
         """Join a Discord voice channel. Returns True on success."""
         if not self._client or not DISCORD_AVAILABLE:
@@ -4359,6 +4395,11 @@ class DiscordAdapter(BasePlatformAdapter):
         )
 
         def _publish_realtime_binding() -> None:
+            if auto_join_owner_id is not None:
+                self._voice_auto_join_sessions[guild_id] = (
+                    str(auto_join_owner_id),
+                    str(channel.id),
+                )
             if linked_text_channel_id is not None:
                 self._voice_text_channels[guild_id] = int(linked_text_channel_id)
             if realtime_user_id is not None:
@@ -4479,6 +4520,7 @@ class DiscordAdapter(BasePlatformAdapter):
                 task.cancel()
             self._voice_text_channels.pop(guild_id, None)
             self._voice_sources.pop(guild_id, None)
+            getattr(self, "_voice_auto_join_sessions", {}).pop(guild_id, None)
 
     # Maximum seconds to wait for voice playback before giving up
     PLAYBACK_TIMEOUT = 120
