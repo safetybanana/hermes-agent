@@ -959,6 +959,14 @@ class DiscordAdapter(BasePlatformAdapter):
         self._voice_text_channels: Dict[int, int] = {}  # guild_id -> text_channel_id
         self._voice_sources: Dict[int, Dict[str, Any]] = {}  # guild_id -> linked text channel source metadata
         self._voice_timeout_tasks: Dict[int, asyncio.Task] = {}  # guild_id -> timeout task
+        raw_voice_timeout = self._config_int(
+            "voice_timeout_seconds",
+            self.VOICE_TIMEOUT,
+            env_key="HERMES_DISCORD_VOICE_TIMEOUT_SECONDS",
+        )
+        if raw_voice_timeout <= 0:
+            raw_voice_timeout = self.VOICE_TIMEOUT
+        self._voice_timeout_seconds = max(60, min(raw_voice_timeout, 3600))
         # Phase 2: voice listening
         self._voice_receivers: Dict[int, VoiceReceiver] = {}  # guild_id -> VoiceReceiver
         self._voice_listen_tasks: Dict[int, asyncio.Task] = {}  # guild_id -> listen loop
@@ -990,6 +998,23 @@ class DiscordAdapter(BasePlatformAdapter):
         self._realtime_session_factory = None
         self._realtime_transcript_callback: Optional[Callable] = None
         self._realtime_turn_callback: Optional[Callable] = None
+        from hermes_constants import get_hermes_home
+        try:
+            from .conversation_capture import DiscordConversationCaptureStore
+        except ImportError:
+            from conversation_capture import DiscordConversationCaptureStore
+        capture_enabled = bool(
+            self._realtime_voice_cfg.enabled
+            and self._realtime_voice_cfg.conversation_recording_enabled
+        )
+        self._conversation_capture_store = DiscordConversationCaptureStore(
+            root=get_hermes_home() / "diagnostics" / "discord-conversations",
+            inactivity_seconds=(
+                self._realtime_voice_cfg.conversation_recording_inactivity_seconds
+            ),
+            max_bytes=self._realtime_voice_cfg.conversation_recording_max_bytes,
+            capture_enabled=capture_enabled,
+        )
         # Track threads where the bot has participated so follow-up messages
         # in those threads don't require @mention.  Persisted to disk so the
         # set survives gateway restarts.
@@ -1379,6 +1404,12 @@ class DiscordAdapter(BasePlatformAdapter):
                     logger.warning("Opus codec found at %s but failed to load", opus_path)
             if not discord.opus.is_loaded():
                 logger.warning("Opus codec not found — voice channel playback disabled")
+
+        # Retention cleanup is independent of whether Discord/Realtime capture
+        # is currently enabled or the bot can connect. This resumes expiry for
+        # evidence retained by a previous enabled run.
+        if not await self._start_conversation_capture_store():
+            return False
 
         if not self.config.token:
             logger.error("[%s] No bot token configured", self.name)
@@ -1958,6 +1989,8 @@ class DiscordAdapter(BasePlatformAdapter):
         self._post_connect_task = None
         self._liveness_task = None
         self._missed_message_backfill_task = None
+
+        await self._stop_conversation_capture_store()
 
         self._release_platform_lock()
 
@@ -4035,6 +4068,31 @@ class DiscordAdapter(BasePlatformAdapter):
         mixers = getattr(self, "_voice_mixers", None)
         return bool(mixers) and mixers.get(guild_id) is not None
 
+    async def _start_conversation_capture_store(self) -> bool:
+        """Start restart-safe cleanup for opt-in temporary evidence."""
+        store = getattr(self, "_conversation_capture_store", None)
+        if store is None:
+            return True
+        try:
+            await store.start()
+            return True
+        except Exception:
+            logger.exception(
+                "Configured Discord conversation recording could not start; "
+                "failing closed"
+            )
+            return False
+
+    async def _stop_conversation_capture_store(self) -> None:
+        """Flush capture state without deleting unexpired evidence."""
+        store = getattr(self, "_conversation_capture_store", None)
+        if store is None:
+            return
+        try:
+            await store.shutdown()
+        except Exception:
+            logger.exception("Discord conversation recording shutdown failed")
+
     async def _start_realtime_voice(self, guild_id: int) -> bool:
         """Start the opt-in OpenAI Realtime sidecar for one guild."""
         cfg = getattr(self, "_realtime_voice_cfg", None)
@@ -4120,6 +4178,33 @@ class DiscordAdapter(BasePlatformAdapter):
             )
             if bound_owner_id is None and bound_source_data:
                 bound_owner_id = bound_source_data.get("user_id")
+            capture_store = getattr(self, "_conversation_capture_store", None)
+            capture_active = bool(
+                capture_store is not None
+                and getattr(capture_store, "capture_enabled", False)
+            )
+            capture_owner_id = (
+                str(bound_owner_id) if bound_owner_id is not None else None
+            )
+
+            def _on_input_pcm_sent(pcm: bytes) -> None:
+                if not capture_active or not capture_owner_id:
+                    return
+                capture_store.enqueue_pcm(
+                    guild_id=str(guild_id),
+                    user_id=capture_owner_id,
+                    pcm=pcm,
+                )
+
+            async def _on_authorized_speech() -> None:
+                if not capture_active or not capture_owner_id:
+                    return
+                result = capture_store.note_authorized_speech(
+                    guild_id=str(guild_id),
+                    user_id=capture_owner_id,
+                )
+                if inspect.isawaitable(result):
+                    await result
 
             def _on_audio(pcm: bytes) -> None:
                 current = self._voice_mixers.get(guild_id)
@@ -4144,6 +4229,14 @@ class DiscordAdapter(BasePlatformAdapter):
             async def _on_user_transcript(transcript: str) -> Optional[str]:
                 nonlocal preserved_reply_text
                 preserved_reply_text = None
+                if capture_active and capture_owner_id:
+                    capture_result = capture_store.append_transcript(
+                        guild_id=str(guild_id),
+                        user_id=capture_owner_id,
+                        transcript=transcript,
+                    )
+                    if inspect.isawaitable(capture_result):
+                        await capture_result
                 text_ch_id = bound_text_ch_id
                 mode_getter = getattr(self, "_voice_mode_getter", None)
                 if text_ch_id is not None and mode_getter is not None:
@@ -4279,6 +4372,8 @@ class DiscordAdapter(BasePlatformAdapter):
                 on_audio_done=_on_audio_done,
                 on_user_transcript=_on_user_transcript,
                 on_assistant_transcript=_on_assistant_transcript,
+                on_input_pcm_sent=_on_input_pcm_sent,
+                on_authorized_speech=_on_authorized_speech,
                 on_interrupt=_on_interrupt,
                 on_speech_failure=_on_speech_failure,
                 on_error=_on_error,
@@ -4624,7 +4719,9 @@ class DiscordAdapter(BasePlatformAdapter):
     async def _voice_timeout_handler(self, guild_id: int) -> None:
         """Auto-disconnect after VOICE_TIMEOUT seconds of inactivity."""
         try:
-            await asyncio.sleep(self.VOICE_TIMEOUT)
+            await asyncio.sleep(
+                getattr(self, "_voice_timeout_seconds", self.VOICE_TIMEOUT)
+            )
         except asyncio.CancelledError:
             return
         text_ch_id = self._voice_text_channels.get(guild_id)
@@ -10097,6 +10194,16 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
     )
     if isinstance(auto_join_cfg, dict):
         seeded_extra["auto_join"] = copy.deepcopy(auto_join_cfg)
+    voice_timeout_cfg = (
+        discord_cfg["voice_timeout_seconds"]
+        if "voice_timeout_seconds" in discord_cfg
+        else direct_extra_cfg.get(
+            "voice_timeout_seconds",
+            platform_extra_cfg.get("voice_timeout_seconds"),
+        )
+    )
+    if voice_timeout_cfg is not None:
+        seeded_extra["voice_timeout_seconds"] = voice_timeout_cfg
     backfill_cfg = discord_cfg.get("missed_message_backfill")
     if isinstance(backfill_cfg, dict):
         seeded_extra["missed_message_backfill"] = dict(backfill_cfg)

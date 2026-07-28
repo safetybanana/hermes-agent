@@ -513,7 +513,7 @@ class SessionResetPolicy:
 @dataclass
 class ChannelOverride:
     """
-    Per-channel override for model, provider, and system prompt.
+    Per-channel override for model, provider, reasoning, and system prompt.
 
     Used in config under platforms.<name>.channel_overrides[channel_id].
     Enables different channels (e.g. Discord #daily vs #dev) to use different
@@ -521,6 +521,7 @@ class ChannelOverride:
     """
     model: Optional[str] = None
     provider: Optional[str] = None
+    reasoning_effort: Optional[str] = None
     system_prompt: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
@@ -529,6 +530,8 @@ class ChannelOverride:
             out["model"] = self.model
         if self.provider is not None:
             out["provider"] = self.provider
+        if self.reasoning_effort is not None:
+            out["reasoning_effort"] = self.reasoning_effort
         if self.system_prompt is not None:
             out["system_prompt"] = self.system_prompt
         return out
@@ -540,6 +543,7 @@ class ChannelOverride:
         return cls(
             model=data.get("model"),
             provider=data.get("provider"),
+            reasoning_effort=data.get("reasoning_effort"),
             system_prompt=data.get("system_prompt"),
         )
 

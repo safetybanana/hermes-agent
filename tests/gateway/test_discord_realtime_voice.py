@@ -25,6 +25,8 @@ def config_mapping():
                 "model": "gpt-realtime-2.1",
                 "voice": "shimmer",
                 "silence_duration_ms": 300,
+                "transcription_language": "en",
+                "noise_reduction": "near_field",
             }
         }
     }
@@ -49,6 +51,112 @@ def test_realtime_config_reads_and_clamps_values(config_mapping):
 
     config_mapping["discord"]["realtime_voice"]["silence_duration_ms"] = 1
     assert RealtimeVoiceConfig.from_mapping(config_mapping).silence_duration_ms == 200
+
+
+def test_transcript_coalescing_config_is_opt_in_and_bounded(config_mapping):
+    from plugins.platforms.discord.realtime_voice import RealtimeVoiceConfig
+
+    assert RealtimeVoiceConfig.from_mapping(config_mapping).transcript_coalescing_ms == 0
+
+    raw = config_mapping["discord"]["realtime_voice"]
+    raw["transcript_coalescing_ms"] = 1
+    assert RealtimeVoiceConfig.from_mapping(config_mapping).transcript_coalescing_ms == 50
+    raw["transcript_coalescing_ms"] = 5000
+    assert RealtimeVoiceConfig.from_mapping(config_mapping).transcript_coalescing_ms == 2000
+    raw["transcript_coalescing_ms"] = "invalid"
+    assert RealtimeVoiceConfig.from_mapping(config_mapping).transcript_coalescing_ms == 0
+
+    legacy_positional = RealtimeVoiceConfig(
+        False,
+        "model",
+        "voice",
+        300,
+        0.5,
+        300,
+        "transcriber",
+        "en",
+        "near_field",
+        123,
+    )
+    assert legacy_positional.max_queue_frames == 123
+    assert legacy_positional.transcript_coalescing_ms == 0
+    assert legacy_positional.conversation_recording_enabled is False
+
+
+def test_conversation_recording_config_is_opt_in_and_bounded(config_mapping):
+    from plugins.platforms.discord.realtime_voice import RealtimeVoiceConfig
+
+    cfg = RealtimeVoiceConfig.from_mapping(config_mapping)
+    assert cfg.conversation_recording_enabled is False
+    assert cfg.conversation_recording_inactivity_seconds == 1200
+    assert cfg.conversation_recording_max_bytes == 268_435_456
+
+    raw = config_mapping["discord"]["realtime_voice"]
+    raw["conversation_recording"] = {
+        "enabled": True,
+        "inactivity_seconds": 1200,
+        "max_bytes": 300_000_000,
+    }
+    cfg = RealtimeVoiceConfig.from_mapping(config_mapping)
+    assert cfg.conversation_recording_enabled is True
+    assert cfg.conversation_recording_inactivity_seconds == 1200
+    assert cfg.conversation_recording_max_bytes == 300_000_000
+
+    raw["conversation_recording"]["inactivity_seconds"] = 1
+    raw["conversation_recording"]["max_bytes"] = 1
+    cfg = RealtimeVoiceConfig.from_mapping(config_mapping)
+    assert cfg.conversation_recording_inactivity_seconds == 1200
+    assert cfg.conversation_recording_max_bytes == 1_048_576
+
+    raw["conversation_recording"]["inactivity_seconds"] = 86_400
+    assert (
+        RealtimeVoiceConfig.from_mapping(config_mapping)
+        .conversation_recording_inactivity_seconds
+        == 1200
+    )
+
+
+def test_transcript_fragment_merge_preserves_lexical_text_and_drops_noise_only():
+    from plugins.platforms.discord.realtime_voice import _merge_transcript_fragments
+
+    assert _merge_transcript_fragments([" Wait ", ",", "I", "see", "?"]) == (
+        "Wait, I see?"
+    )
+    assert _merge_transcript_fragments(["I", "'m", "here"]) == "I'm here"
+    assert _merge_transcript_fragments(["(", "aside", ")"]) == "(aside)"
+    assert _merge_transcript_fragments(["say", '"', "hello", '"']) == (
+        'say "hello"'
+    )
+    assert _merge_transcript_fragments([" ", "!", "..."]) == ""
+
+
+@pytest.mark.asyncio
+async def test_sent_input_pcm_and_authorized_speech_callbacks_are_separate(config_mapping):
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    websocket = AsyncMock()
+    sent_pcm = []
+    speech_activity = MagicMock()
+    session = OpenAIRealtimeVoiceSession(
+        config=RealtimeVoiceConfig.from_mapping(config_mapping),
+        api_key="secret",
+        on_input_pcm_sent=sent_pcm.append,
+        on_authorized_speech=speech_activity,
+    )
+    session._websocket = websocket
+
+    await session.append_discord_pcm(b"\x01\x00" * 1920)
+    provider_pcm = base64.b64decode(json.loads(websocket.send.await_args.args[0])["audio"])
+    assert sent_pcm == [provider_pcm]
+    speech_activity.assert_not_called()
+
+    await session.handle_server_event(
+        {"type": "input_audio_buffer.speech_started", "item_id": "item-1"}
+    )
+    speech_activity.assert_called_once_with()
 
 
 def test_discord_pcm_converts_to_realtime_pcm_and_back():
@@ -86,6 +194,9 @@ def test_session_update_requests_audio_vad_and_transcription(config_mapping):
     session = event["session"]
     assert session["output_modalities"] == ["audio"]
     assert session["audio"]["input"]["format"]["rate"] == 24000
+    assert session["audio"]["input"]["noise_reduction"] == {
+        "type": "near_field"
+    }
     assert session["audio"]["input"]["turn_detection"] == {
         "type": "server_vad",
         "threshold": 0.5,
@@ -94,7 +205,10 @@ def test_session_update_requests_audio_vad_and_transcription(config_mapping):
         "create_response": False,
         "interrupt_response": False,
     }
-    assert session["audio"]["input"]["transcription"]["model"] == "gpt-4o-mini-transcribe"
+    assert session["audio"]["input"]["transcription"] == {
+        "model": "gpt-4o-mini-transcribe",
+        "language": "en",
+    }
     assert session["audio"]["output"]["voice"] == "shimmer"
     assert session["audio"]["output"]["format"] == {
         "type": "audio/pcm", "rate": 24000
@@ -209,6 +323,1258 @@ async def test_client_appends_audio_and_routes_server_events(config_mapping):
 
 
 @pytest.mark.asyncio
+async def test_final_transcript_fragments_coalesce_after_speech_is_quiet(config_mapping):
+    from dataclasses import replace
+
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    config = replace(
+        RealtimeVoiceConfig.from_mapping(config_mapping),
+        transcript_coalescing_ms=5,
+    )
+    full_agent = AsyncMock(return_value=None)
+    interrupted = AsyncMock(return_value=0)
+    session = OpenAIRealtimeVoiceSession(
+        config=config,
+        api_key="secret",
+        on_user_transcript=full_agent,
+        on_interrupt=interrupted,
+    )
+    session._websocket = AsyncMock()
+
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "fragment-1",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "fragment-1",
+    })
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "fragment-1",
+        "transcript": "Hello",
+    })
+    interrupted.reset_mock()
+
+    # New speech inside the quiet window must disarm the old timer without
+    # delaying the existing barge-in callback.
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "fragment-2",
+    })
+    interrupted.assert_awaited_once_with()
+    await asyncio.sleep(0.01)
+    full_agent.assert_not_awaited()
+
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "fragment-2",
+    })
+    # OpenAI can deliver the finalized transcript well after speech_stopped.
+    # The quiet-window timer must not flush the earlier fragment while this
+    # correlated transcript is still outstanding.
+    await asyncio.sleep(0.01)
+    full_agent.assert_not_awaited()
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "fragment-2",
+        "transcript": "world.",
+    })
+    await asyncio.sleep(0.02)
+
+    full_agent.assert_awaited_once_with("Hello world.")
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_missing_final_transcript_releases_earlier_fragment_after_timeout(
+    config_mapping, monkeypatch
+):
+    from dataclasses import replace
+
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    monkeypatch.setattr(
+        realtime_voice,
+        "_TRANSCRIPT_FINALIZATION_TIMEOUT_SECONDS",
+        0.01,
+    )
+    config = replace(
+        RealtimeVoiceConfig.from_mapping(config_mapping),
+        transcript_coalescing_ms=5,
+    )
+    full_agent = AsyncMock(return_value=None)
+    session = OpenAIRealtimeVoiceSession(
+        config=config,
+        api_key="secret",
+        on_user_transcript=full_agent,
+    )
+    session._websocket = AsyncMock()
+
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "complete",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "complete",
+    })
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "complete",
+        "transcript": "Preserve me.",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "never-finalized",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "never-finalized",
+    })
+
+    await asyncio.sleep(0.04)
+
+    full_agent.assert_awaited_once_with("Preserve me.")
+    assert session._speech_sequences == {}
+    assert session._speech_generations == {}
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_empty_final_transcript_releases_earlier_fragment_without_timeout(
+    config_mapping
+):
+    from dataclasses import replace
+
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    config = replace(
+        RealtimeVoiceConfig.from_mapping(config_mapping),
+        transcript_coalescing_ms=5,
+    )
+    full_agent = AsyncMock(return_value=None)
+    session = OpenAIRealtimeVoiceSession(
+        config=config,
+        api_key="secret",
+        on_user_transcript=full_agent,
+    )
+    session._websocket = AsyncMock()
+
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "earlier",
+        "transcript": "Keep this.",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "empty-final",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "empty-final",
+    })
+    wait_task = session._transcript_wait_task
+    assert wait_task is not None and not wait_task.done()
+
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "empty-final",
+        "transcript": "   ",
+    })
+    await asyncio.sleep(0.02)
+
+    assert wait_task.done()
+    assert session._speech_sequences == {}
+    assert session._speech_generations == {}
+    full_agent.assert_awaited_once_with("Keep this.")
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_disabled_coalescing_has_no_finalization_wait_or_delay(config_mapping):
+    from dataclasses import replace
+
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    config = replace(
+        RealtimeVoiceConfig.from_mapping(config_mapping),
+        transcript_coalescing_ms=0,
+    )
+    full_agent = AsyncMock(return_value=None)
+    session = OpenAIRealtimeVoiceSession(
+        config=config,
+        api_key="secret",
+        on_user_transcript=full_agent,
+    )
+    session._websocket = AsyncMock()
+
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "direct",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "direct",
+    })
+    assert session._transcript_wait_task is None
+    assert session._transcript_flush_task is None
+
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "direct",
+        "transcript": "Dispatch now.",
+    })
+    await asyncio.sleep(0)
+
+    full_agent.assert_awaited_once_with("Dispatch now.")
+    assert session._transcript_wait_task is None
+    assert session._transcript_flush_task is None
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_one_shot_diagnostic_capture_writes_one_private_wav_and_transcript(
+    config_mapping, monkeypatch, tmp_path
+):
+    import wave
+    from dataclasses import replace
+
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    capture_dir = tmp_path / "captures"
+    capture_dir.mkdir(mode=0o700)
+    sentinel = capture_dir / "capture-next-realtime-utterance"
+    sentinel.write_text("armed\n")
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_SENTINEL", sentinel)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_RETENTION_SECONDS", 1)
+    config = replace(
+        RealtimeVoiceConfig.from_mapping(config_mapping),
+        transcript_coalescing_ms=5,
+    )
+    session = OpenAIRealtimeVoiceSession(config=config, api_key="secret")
+    session._websocket = AsyncMock()
+    pre_roll_frame = b"\x01\x00" * 1920
+    speech_frame = b"\x02\x00" * 1920
+
+    for _ in range(105):
+        session.enqueue_discord_pcm(pre_roll_frame)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "captured",
+    })
+    session.enqueue_discord_pcm(speech_frame)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "captured",
+    })
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "captured",
+        "transcript": "Compare this transcript.",
+    })
+    await asyncio.sleep(0.02)
+
+    assert not sentinel.exists()
+    wav_files = list(capture_dir.glob("*.wav"))
+    text_files = list(capture_dir.glob("*.txt"))
+    assert len(wav_files) == 1
+    assert len(text_files) == 1
+    assert oct(capture_dir.stat().st_mode & 0o777) == "0o700"
+    assert oct(wav_files[0].stat().st_mode & 0o777) == "0o600"
+    assert oct(text_files[0].stat().st_mode & 0o777) == "0o600"
+    with wave.open(str(wav_files[0]), "rb") as recording:
+        assert recording.getnchannels() == 2
+        assert recording.getsampwidth() == 2
+        assert recording.getframerate() == 48000
+        assert recording.getnframes() == 101 * 960
+    assert text_files[0].read_text() == "Compare this transcript.\n"
+
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "not-captured",
+    })
+    session.enqueue_discord_pcm(speech_frame)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "not-captured",
+    })
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "not-captured",
+        "transcript": "Do not save this.",
+    })
+    await asyncio.sleep(0.02)
+    assert len(list(capture_dir.glob("*.wav"))) == 1
+    await asyncio.sleep(1.05)
+    assert list(capture_dir.glob("*.wav")) == []
+    assert list(capture_dir.glob("*.txt")) == []
+    await session.close()
+
+
+def test_session_startup_removes_only_stale_owned_diagnostic_artifacts(
+    config_mapping, monkeypatch, tmp_path
+):
+    import os
+    import time
+
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    capture_dir = tmp_path / "captures"
+    capture_dir.mkdir(mode=0o700)
+    sentinel = capture_dir / "capture-next-realtime-utterance"
+    stale_wav = capture_dir / "realtime-voice-old.wav"
+    stale_txt = capture_dir / "realtime-voice-old.txt"
+    fresh_wav = capture_dir / "realtime-voice-fresh.wav"
+    unrelated = capture_dir / "keep-me.txt"
+    for path in (stale_wav, stale_txt, fresh_wav, unrelated):
+        path.write_bytes(b"fixture")
+    old = time.time() - 61
+    os.utime(stale_wav, (old, old))
+    os.utime(stale_txt, (old, old))
+
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_SENTINEL", sentinel)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_RETENTION_SECONDS", 60)
+
+    OpenAIRealtimeVoiceSession(
+        config=RealtimeVoiceConfig.from_mapping(config_mapping),
+        api_key="secret",
+    )
+
+    assert not stale_wav.exists()
+    assert not stale_txt.exists()
+    assert fresh_wav.exists()
+    assert unrelated.exists()
+
+
+@pytest.mark.asyncio
+async def test_empty_terminal_transcript_ends_one_shot_capture(config_mapping, monkeypatch, tmp_path):
+    from dataclasses import replace
+
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    capture_dir = tmp_path / "captures"
+    capture_dir.mkdir(mode=0o700)
+    sentinel = capture_dir / "capture-next-realtime-utterance"
+    sentinel.write_text("armed\n")
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_SENTINEL", sentinel)
+    config = replace(
+        RealtimeVoiceConfig.from_mapping(config_mapping),
+        transcript_coalescing_ms=5,
+    )
+    session = OpenAIRealtimeVoiceSession(config=config, api_key="secret")
+    session._websocket = AsyncMock()
+    frame = b"\x03\x00" * 1920
+    session.enqueue_discord_pcm(frame)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "empty",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "empty",
+    })
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "empty",
+        "transcript": "   ",
+    })
+    await asyncio.sleep(0)
+
+    assert session._diagnostic_capture_pcm is None
+    assert len(list(capture_dir.glob("*.wav"))) == 1
+    transcript_files = list(capture_dir.glob("*.txt"))
+    assert len(transcript_files) == 1
+    assert transcript_files[0].read_text() == "\n"
+    await session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("coalescing_ms", "item_id"),
+    ((0, "missing"), (5, "")),
+)
+async def test_missing_transcript_timeout_ends_one_shot_capture(
+    config_mapping, monkeypatch, tmp_path, coalescing_ms, item_id
+):
+    from dataclasses import replace
+    import wave
+
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    capture_dir = tmp_path / "captures"
+    capture_dir.mkdir(mode=0o700)
+    sentinel = capture_dir / "capture-next-realtime-utterance"
+    sentinel.write_text("armed\n")
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_SENTINEL", sentinel)
+    monkeypatch.setattr(
+        realtime_voice,
+        "_TRANSCRIPT_FINALIZATION_TIMEOUT_SECONDS",
+        0.01,
+    )
+    config = replace(
+        RealtimeVoiceConfig.from_mapping(config_mapping),
+        transcript_coalescing_ms=coalescing_ms,
+    )
+    session = OpenAIRealtimeVoiceSession(config=config, api_key="secret")
+    session._websocket = AsyncMock()
+    session.enqueue_discord_pcm(b"\x05\x00" * 1920)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": item_id,
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": item_id,
+    })
+
+    await asyncio.sleep(0.03)
+    session.enqueue_discord_pcm(b"\x07\x00" * 1920)
+
+    assert session._diagnostic_capture_pcm is None
+    wav_files = list(capture_dir.glob("*.wav"))
+    assert len(wav_files) == 1
+    with wave.open(str(wav_files[0]), "rb") as recording:
+        assert recording.getnframes() == 960
+    transcript_files = list(capture_dir.glob("*.txt"))
+    assert len(transcript_files) == 1
+    assert transcript_files[0].read_text() == "\n"
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_diagnostic_timeout_is_not_extended_by_later_speech(
+    config_mapping, monkeypatch, tmp_path
+):
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    capture_dir = tmp_path / "captures"
+    capture_dir.mkdir(mode=0o700)
+    sentinel = capture_dir / "capture-next-realtime-utterance"
+    sentinel.write_text("armed\n")
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_SENTINEL", sentinel)
+    monkeypatch.setattr(
+        realtime_voice,
+        "_TRANSCRIPT_FINALIZATION_TIMEOUT_SECONDS",
+        0.03,
+    )
+    session = OpenAIRealtimeVoiceSession(
+        config=RealtimeVoiceConfig.from_mapping(config_mapping),
+        api_key="secret",
+    )
+    session._websocket = AsyncMock()
+    session.enqueue_discord_pcm(b"\x08\x00" * 1920)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "first",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "first",
+    })
+    await asyncio.sleep(0.02)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "second",
+    })
+    session.enqueue_discord_pcm(b"\x09\x00" * 1920)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "second",
+    })
+
+    await asyncio.sleep(0.02)
+
+    assert session._diagnostic_capture_pcm is None
+    assert len(list(capture_dir.glob("*.wav"))) == 1
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_later_speech_started_seals_capture_before_later_turn_pcm(
+    config_mapping, monkeypatch, tmp_path
+):
+    import wave
+
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    capture_dir = tmp_path / "captures"
+    capture_dir.mkdir(mode=0o700)
+    sentinel = capture_dir / "capture-next-realtime-utterance"
+    sentinel.write_text("armed\n")
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_SENTINEL", sentinel)
+    monkeypatch.setattr(
+        realtime_voice,
+        "_TRANSCRIPT_FINALIZATION_TIMEOUT_SECONDS",
+        0.05,
+    )
+    session = OpenAIRealtimeVoiceSession(
+        config=RealtimeVoiceConfig.from_mapping(config_mapping),
+        api_key="secret",
+    )
+    session._websocket = AsyncMock()
+    first_frame = b"\x0a\x00" * 1920
+    later_frame = b"\x0b\x00" * 1920
+    session.enqueue_discord_pcm(first_frame)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "first",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "first",
+    })
+
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "later-turn",
+    })
+    session.enqueue_discord_pcm(later_frame)
+
+    wav_files = list(capture_dir.glob("*.wav"))
+    assert len(wav_files) == 1
+    with wave.open(str(wav_files[0]), "rb") as recording:
+        assert recording.getnframes() == 960
+        assert recording.readframes(960) == first_frame
+    assert list(capture_dir.glob("*.txt"))[0].read_text() == "\n"
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_late_transcript_after_capture_timeout_does_not_publish_second_pair(
+    config_mapping, monkeypatch, tmp_path
+):
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    capture_dir = tmp_path / "captures"
+    capture_dir.mkdir(mode=0o700)
+    sentinel = capture_dir / "capture-next-realtime-utterance"
+    sentinel.write_text("armed\n")
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_SENTINEL", sentinel)
+    monkeypatch.setattr(
+        realtime_voice,
+        "_TRANSCRIPT_FINALIZATION_TIMEOUT_SECONDS",
+        0.01,
+    )
+    session = OpenAIRealtimeVoiceSession(
+        config=RealtimeVoiceConfig.from_mapping(config_mapping),
+        api_key="secret",
+    )
+    session._websocket = AsyncMock()
+    session.enqueue_discord_pcm(b"\x0c\x00" * 1920)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "late",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "late",
+    })
+    await asyncio.sleep(0.03)
+
+    wav_files = list(capture_dir.glob("*.wav"))
+    text_files = list(capture_dir.glob("*.txt"))
+    assert len(wav_files) == len(text_files) == 1
+    assert text_files[0].read_text() == "\n"
+
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "late",
+        "transcript": "Arrived after privacy deadline.",
+    })
+    await asyncio.sleep(0)
+
+    assert list(capture_dir.glob("*.wav")) == wav_files
+    assert list(capture_dir.glob("*.txt")) == text_files
+    assert text_files[0].read_text() == "\n"
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_no_sentinel_never_creates_diagnostic_artifacts(
+    config_mapping, monkeypatch, tmp_path
+):
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    capture_dir = tmp_path / "captures"
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(
+        realtime_voice,
+        "_DIAGNOSTIC_CAPTURE_SENTINEL",
+        capture_dir / "capture-next-realtime-utterance",
+    )
+    session = OpenAIRealtimeVoiceSession(
+        config=RealtimeVoiceConfig.from_mapping(config_mapping),
+        api_key="secret",
+    )
+    session._websocket = AsyncMock()
+    session.enqueue_discord_pcm(b"\x0d\x00" * 1920)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "ordinary",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "ordinary",
+    })
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "ordinary",
+        "transcript": "Ordinary turn.",
+    })
+    await asyncio.sleep(0)
+
+    assert session._diagnostic_capture_pcm is None
+    assert not capture_dir.exists()
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_transcript_before_coalescer_flush_cannot_reopen_capture_for_later_pcm(
+    config_mapping, monkeypatch, tmp_path
+):
+    from dataclasses import replace
+    import wave
+
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    capture_dir = tmp_path / "captures"
+    capture_dir.mkdir(mode=0o700)
+    sentinel = capture_dir / "capture-next-realtime-utterance"
+    sentinel.write_text("armed\n")
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_SENTINEL", sentinel)
+    config = replace(
+        RealtimeVoiceConfig.from_mapping(config_mapping),
+        transcript_coalescing_ms=50,
+    )
+    session = OpenAIRealtimeVoiceSession(config=config, api_key="secret")
+    session._websocket = AsyncMock()
+    first_frame = b"\x10\x00" * 1920
+    later_frame = b"\x11\x00" * 1920
+    session.enqueue_discord_pcm(first_frame)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "first",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "first",
+    })
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "first",
+        "transcript": "First fragment.",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "later",
+    })
+    session.enqueue_discord_pcm(later_frame)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "later",
+    })
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "later",
+        "transcript": "Later fragment.",
+    })
+    await asyncio.sleep(0.08)
+
+    wav_files = list(capture_dir.glob("*.wav"))
+    assert len(wav_files) == 1
+    with wave.open(str(wav_files[0]), "rb") as recording:
+        assert recording.getnframes() == 960
+        assert recording.readframes(960) == first_frame
+    transcript_files = list(capture_dir.glob("*.txt"))
+    assert len(transcript_files) == 1
+    assert transcript_files[0].read_text() == "First fragment.\n"
+    await session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("coalescing_ms", [0, 5])
+async def test_nonmatching_transcript_cannot_finalize_identified_capture(
+    config_mapping, monkeypatch, tmp_path, coalescing_ms
+):
+    from dataclasses import replace
+
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    capture_dir = tmp_path / "captures"
+    capture_dir.mkdir(mode=0o700)
+    sentinel = capture_dir / "capture-next-realtime-utterance"
+    sentinel.write_text("armed\n")
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_SENTINEL", sentinel)
+    config = replace(
+        RealtimeVoiceConfig.from_mapping(config_mapping),
+        transcript_coalescing_ms=coalescing_ms,
+    )
+    session = OpenAIRealtimeVoiceSession(config=config, api_key="secret")
+    session._websocket = AsyncMock()
+    session.enqueue_discord_pcm(b"\x13\x00" * 1920)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "captured-a",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "captured-a",
+    })
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "other-b",
+        "transcript": "TEXT FOR B",
+    })
+    await asyncio.sleep(0.02)
+
+    assert list(capture_dir.glob("*.wav")) == []
+    assert list(capture_dir.glob("*.txt")) == []
+
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "captured-a",
+        "transcript": "TEXT FOR A",
+    })
+    await asyncio.sleep(0.02)
+
+    transcript_files = list(capture_dir.glob("*.txt"))
+    assert len(transcript_files) == 1
+    assert transcript_files[0].read_text() == "TEXT FOR A\n"
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_capture_timeout_ignores_unrelated_pending_coalescer_fragment(
+    config_mapping, monkeypatch, tmp_path
+):
+    from dataclasses import replace
+
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    capture_dir = tmp_path / "captures"
+    capture_dir.mkdir(mode=0o700)
+    sentinel = capture_dir / "capture-next-realtime-utterance"
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_SENTINEL", sentinel)
+    monkeypatch.setattr(
+        realtime_voice,
+        "_TRANSCRIPT_FINALIZATION_TIMEOUT_SECONDS",
+        0.01,
+    )
+    config = replace(
+        RealtimeVoiceConfig.from_mapping(config_mapping),
+        transcript_coalescing_ms=100,
+    )
+    session = OpenAIRealtimeVoiceSession(config=config, api_key="secret")
+    session._websocket = AsyncMock()
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "prior",
+        "transcript": "PRIOR PRIVATE TEXT",
+    })
+    sentinel.write_text("armed\n")
+    session.enqueue_discord_pcm(b"\x14\x00" * 1920)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "captured-a",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "captured-a",
+    })
+    await asyncio.sleep(0.03)
+
+    transcript_files = list(capture_dir.glob("*.txt"))
+    assert len(transcript_files) == 1
+    assert transcript_files[0].read_text() == "\n"
+    await asyncio.sleep(0.12)
+    assert transcript_files[0].read_text() == "\n"
+    assert len(list(capture_dir.glob("*.wav"))) == 1
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_missing_id_transcript_cannot_finalize_identified_capture(
+    config_mapping, monkeypatch, tmp_path
+):
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    capture_dir = tmp_path / "captures"
+    capture_dir.mkdir(mode=0o700)
+    sentinel = capture_dir / "capture-next-realtime-utterance"
+    sentinel.write_text("armed\n")
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_SENTINEL", sentinel)
+    session = OpenAIRealtimeVoiceSession(
+        config=RealtimeVoiceConfig.from_mapping(config_mapping),
+        api_key="secret",
+    )
+    session._websocket = AsyncMock()
+    session.enqueue_discord_pcm(b"\x15\x00" * 1920)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "captured-a",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "captured-a",
+    })
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "event_id": "captured-a",
+        "transcript": "UNBOUND TEXT",
+    })
+    await asyncio.sleep(0)
+    assert list(capture_dir.glob("*.txt")) == []
+
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "captured-a",
+        "transcript": "BOUND TEXT",
+    })
+    await asyncio.sleep(0)
+    transcript_files = list(capture_dir.glob("*.txt"))
+    assert len(transcript_files) == 1
+    assert transcript_files[0].read_text() == "BOUND TEXT\n"
+    await session.close()
+
+
+def test_diagnostic_pre_roll_is_bounded_by_hard_byte_cap(
+    config_mapping, monkeypatch, tmp_path
+):
+    import wave
+
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    capture_dir = tmp_path / "captures"
+    capture_dir.mkdir(mode=0o700)
+    sentinel = capture_dir / "capture-next-realtime-utterance"
+    sentinel.write_text("armed\n")
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_SENTINEL", sentinel)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_MAX_BYTES", 100)
+    session = OpenAIRealtimeVoiceSession(
+        config=RealtimeVoiceConfig.from_mapping(config_mapping),
+        api_key="secret",
+    )
+    session.enqueue_discord_pcm(b"\x12\x00" * 100)
+    assert sum(len(chunk) for chunk in session._diagnostic_pre_roll) <= 100
+
+    session._begin_diagnostic_capture_if_armed()
+
+    wav_files = list(capture_dir.glob("*.wav"))
+    assert len(wav_files) == 1
+    with wave.open(str(wav_files[0]), "rb") as recording:
+        assert recording.getnframes() * 4 <= 100
+    transcript_files = list(capture_dir.glob("*.txt"))
+    assert len(transcript_files) == 1
+    assert transcript_files[0].read_text() == "\n"
+
+
+@pytest.mark.asyncio
+async def test_diagnostic_pre_roll_excludes_pcm_from_prior_completed_turn(
+    config_mapping, monkeypatch, tmp_path
+):
+    import wave
+
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    capture_dir = tmp_path / "captures"
+    capture_dir.mkdir(mode=0o700)
+    sentinel = capture_dir / "capture-next-realtime-utterance"
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_SENTINEL", sentinel)
+    session = OpenAIRealtimeVoiceSession(
+        config=RealtimeVoiceConfig.from_mapping(config_mapping),
+        api_key="secret",
+    )
+    session._websocket = AsyncMock()
+    prior_frame = b"\x0e\x00" * 1920
+    current_frame = b"\x0f\x00" * 1920
+
+    session.enqueue_discord_pcm(prior_frame)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "prior",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "prior",
+    })
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "prior",
+        "transcript": "Prior turn.",
+    })
+    await asyncio.sleep(0)
+
+    sentinel.write_text("armed\n")
+    session.enqueue_discord_pcm(current_frame)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "current",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "current",
+    })
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "current",
+        "transcript": "Current turn.",
+    })
+    await asyncio.sleep(0)
+
+    wav_files = list(capture_dir.glob("*.wav"))
+    assert len(wav_files) == 1
+    with wave.open(str(wav_files[0]), "rb") as recording:
+        assert recording.getnframes() == 960
+        assert recording.readframes(960) == current_frame
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_close_discards_unfinished_one_shot_capture(
+    config_mapping, monkeypatch, tmp_path
+):
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    capture_dir = tmp_path / "captures"
+    capture_dir.mkdir(mode=0o700)
+    sentinel = capture_dir / "capture-next-realtime-utterance"
+    sentinel.write_text("armed\n")
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_SENTINEL", sentinel)
+    session = OpenAIRealtimeVoiceSession(
+        config=RealtimeVoiceConfig.from_mapping(config_mapping),
+        api_key="secret",
+    )
+    session._websocket = AsyncMock()
+    session.enqueue_discord_pcm(b"\x06\x00" * 1920)
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "unfinished",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "unfinished",
+    })
+    timeout_task = session._diagnostic_timeout_task
+    assert session._diagnostic_capture_pcm is not None
+    assert timeout_task is not None and not timeout_task.done()
+
+    await session.close()
+
+    assert timeout_task.done()
+    assert session._diagnostic_timeout_task is None
+    assert session._diagnostic_capture_pcm is None
+    assert list(capture_dir.glob("*.wav")) == []
+    assert list(capture_dir.glob("*.txt")) == []
+
+
+def test_diagnostic_capture_write_failure_removes_all_partial_files(
+    config_mapping, monkeypatch, tmp_path
+):
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    capture_dir = tmp_path / "captures"
+    capture_dir.mkdir(mode=0o700)
+    sentinel = capture_dir / "capture-next-realtime-utterance"
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_SENTINEL", sentinel)
+    real_open = realtime_voice.os.open
+
+    def fail_transcript_temp(path, flags, mode=0o777, *, dir_fd=None):
+        if str(path).endswith(".txt.tmp"):
+            raise OSError("forced transcript staging failure")
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(realtime_voice.os, "open", fail_transcript_temp)
+    session = OpenAIRealtimeVoiceSession(
+        config=RealtimeVoiceConfig.from_mapping(config_mapping),
+        api_key="secret",
+    )
+    session._diagnostic_capture_pcm = bytearray(b"\x04\x00" * 1920)
+
+    session._finalize_diagnostic_capture("Private transcript.")
+
+    assert session._diagnostic_capture_pcm is None
+    assert list(capture_dir.iterdir()) == []
+
+
+def test_diagnostic_capture_rejects_symlinked_directory(
+    config_mapping, monkeypatch, tmp_path
+):
+    from plugins.platforms.discord import realtime_voice
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    target = tmp_path / "redirect-target"
+    target.mkdir(mode=0o755)
+    capture_dir = tmp_path / "captures"
+    capture_dir.symlink_to(target, target_is_directory=True)
+    sentinel = capture_dir / "capture-next-realtime-utterance"
+    sentinel.write_text("armed\n")
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_DIR", capture_dir)
+    monkeypatch.setattr(realtime_voice, "_DIAGNOSTIC_CAPTURE_SENTINEL", sentinel)
+    session = OpenAIRealtimeVoiceSession(
+        config=RealtimeVoiceConfig.from_mapping(config_mapping),
+        api_key="secret",
+    )
+
+    session._begin_diagnostic_capture_if_armed()
+
+    assert session._diagnostic_capture_pcm is None
+    assert sentinel.exists()
+    assert oct(target.stat().st_mode & 0o777) == "0o755"
+    assert list(target.glob("*.wav")) == []
+    assert list(target.glob("*.txt")) == []
+
+
+@pytest.mark.asyncio
+async def test_coalescer_orders_late_transcripts_by_speech_start(config_mapping):
+    from dataclasses import replace
+
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    config = replace(
+        RealtimeVoiceConfig.from_mapping(config_mapping),
+        transcript_coalescing_ms=5,
+    )
+    calls = []
+    session = OpenAIRealtimeVoiceSession(
+        config=config,
+        api_key="secret",
+        on_user_transcript=lambda transcript: calls.append(transcript),
+    )
+    session._websocket = AsyncMock()
+
+    for item_id in ("earlier", "later"):
+        await session.handle_server_event({
+            "type": "input_audio_buffer.speech_started",
+            "item_id": item_id,
+        })
+        await session.handle_server_event({
+            "type": "input_audio_buffer.speech_stopped",
+            "item_id": item_id,
+        })
+    for item_id, transcript in (
+        ("later", "second"),
+        ("uncorrelated-punctuation", ","),
+        ("earlier", "First"),
+    ):
+        await session.handle_server_event({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": item_id,
+            "transcript": transcript,
+        })
+
+    await asyncio.sleep(0.02)
+    assert calls == ["First, second"]
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_coalescer_attaches_punctuation_and_retains_one_char_words(config_mapping):
+    from dataclasses import replace
+
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    config = replace(
+        RealtimeVoiceConfig.from_mapping(config_mapping),
+        transcript_coalescing_ms=5,
+    )
+    calls = []
+    session = OpenAIRealtimeVoiceSession(
+        config=config,
+        api_key="secret",
+        on_user_transcript=lambda transcript: calls.append(transcript),
+    )
+    session._websocket = AsyncMock()
+
+    for index, transcript in enumerate(("Wait", ",", "I", "see", "?")):
+        await session.handle_server_event({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": f"fragment-{index}",
+            "transcript": transcript,
+        })
+
+    await asyncio.sleep(0.02)
+    assert calls == ["Wait, I see?"]
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_close_discards_pending_coalesced_transcript(config_mapping):
+    from dataclasses import replace
+
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    config = replace(
+        RealtimeVoiceConfig.from_mapping(config_mapping),
+        transcript_coalescing_ms=20,
+    )
+    full_agent = AsyncMock(return_value=None)
+    websocket = AsyncMock()
+    session = OpenAIRealtimeVoiceSession(
+        config=config,
+        api_key="secret",
+        on_user_transcript=full_agent,
+    )
+    session._websocket = websocket
+    await session.handle_server_event({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "pending",
+        "transcript": "Do not dispatch this",
+    })
+    flush_task = session._transcript_flush_task
+    assert flush_task is not None and not flush_task.done()
+
+    await session.close()
+    assert flush_task.done()
+    assert session._pending_transcript_fragments == []
+    await asyncio.sleep(0.03)
+
+    full_agent.assert_not_awaited()
+    websocket.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_close_drains_outstanding_transcript_wait(config_mapping):
+    from dataclasses import replace
+
+    from plugins.platforms.discord.realtime_voice import (
+        OpenAIRealtimeVoiceSession,
+        RealtimeVoiceConfig,
+    )
+
+    config = replace(
+        RealtimeVoiceConfig.from_mapping(config_mapping),
+        transcript_coalescing_ms=20,
+    )
+    websocket = AsyncMock()
+    session = OpenAIRealtimeVoiceSession(config=config, api_key="secret")
+    session._websocket = websocket
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_started",
+        "item_id": "never-finalized",
+    })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "never-finalized",
+    })
+    wait_task = session._transcript_wait_task
+    assert wait_task is not None and not wait_task.done()
+
+    await session.close()
+
+    assert wait_task.done()
+    assert session._transcript_wait_task is None
+    assert session._speech_sequences == {}
+    assert session._speech_generations == {}
+    websocket.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_final_transcript_forces_nonblocking_full_agent_turn(config_mapping):
     from plugins.platforms.discord.realtime_voice import (
         OpenAIRealtimeVoiceSession,
@@ -270,7 +1636,7 @@ async def test_final_transcript_forces_nonblocking_full_agent_turn(config_mappin
 
 
 @pytest.mark.asyncio
-async def test_new_speech_during_reasoning_suppresses_stale_audio_without_cancelling_agent(
+async def test_new_speech_during_reasoning_waits_then_speaks_both_answers(
     config_mapping,
 ):
     from plugins.platforms.discord.realtime_voice import (
@@ -307,9 +1673,29 @@ async def test_new_speech_during_reasoning_suppresses_stale_audio_without_cancel
     })
     assert not task.cancelled()
     release.set()
-    await task
+    await asyncio.sleep(0)
     session._websocket.send.assert_not_awaited()
     session.on_interrupt.assert_awaited_once()
+
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "utterance-2",
+    })
+    await _wait_for_send_count(session._websocket, 1)
+    first_create = json.loads(session._websocket.send.call_args_list[0].args[0])
+    first_turn_id = first_create["response"]["metadata"]["hermes_turn_id"]
+    assert first_create["response"]["input"][0]["content"][0]["text"] == (
+        "Still authoritative."
+    )
+    await session.handle_server_event({
+        "type": "response.done",
+        "response": {
+            "id": "response-1",
+            "status": "completed",
+            "metadata": {"hermes_turn_id": first_turn_id},
+        },
+    })
+    await task
 
     await session.handle_server_event({
         "type": "conversation.item.input_audio_transcription.completed",
@@ -321,8 +1707,8 @@ async def test_new_speech_during_reasoning_suppresses_stale_audio_without_cancel
         for candidate in session._authoritative_turn_tasks
         if candidate is not task
     )
-    await _wait_for_send_count(session._websocket, 1)
-    create = json.loads(session._websocket.send.call_args_list[0].args[0])
+    await _wait_for_send_count(session._websocket, 2)
+    create = json.loads(session._websocket.send.call_args_list[1].args[0])
     turn_id = create["response"]["metadata"]["hermes_turn_id"]
     await session.handle_server_event({
         "type": "response.done",
@@ -333,7 +1719,7 @@ async def test_new_speech_during_reasoning_suppresses_stale_audio_without_cancel
         },
     })
     await second_task
-    session._websocket.send.assert_awaited_once()
+    assert session._websocket.send.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -455,7 +1841,7 @@ async def test_speech_started_after_response_done_does_not_send_stale_cancel(
 
 
 @pytest.mark.asyncio
-async def test_new_speech_suppresses_authoritative_turns_already_queued(
+async def test_new_speech_preserves_authoritative_turns_already_queued(
     config_mapping,
 ):
     from plugins.platforms.discord.realtime_voice import (
@@ -483,6 +1869,19 @@ async def test_new_speech_suppresses_authoritative_turns_already_queued(
     )
     session._websocket = websocket
 
+    async def complete_response(index, response_id):
+        await _wait_for_send_count(websocket, index + 1)
+        create = json.loads(websocket.send.call_args_list[index].args[0])
+        turn_id = create["response"]["metadata"]["hermes_turn_id"]
+        await session.handle_server_event({
+            "type": "response.done",
+            "response": {
+                "id": response_id,
+                "status": "completed",
+                "metadata": {"hermes_turn_id": turn_id},
+            },
+        })
+
     for index, transcript in enumerate(("First", "Second"), start=1):
         await session.handle_server_event({
             "type": "conversation.item.input_audio_transcription.completed",
@@ -497,10 +1896,17 @@ async def test_new_speech_suppresses_authoritative_turns_already_queued(
         "item_id": "utterance-3",
     })
     release_first.set()
+    await asyncio.sleep(0)
+    websocket.send.assert_not_awaited()
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "utterance-3",
+    })
+    await complete_response(0, "response-1")
+    await complete_response(1, "response-2")
     await asyncio.gather(*queued_tasks)
 
     assert calls == ["First", "Second"]
-    websocket.send.assert_not_awaited()
 
     await session.handle_server_event({
         "type": "conversation.item.input_audio_transcription.completed",
@@ -508,23 +1914,13 @@ async def test_new_speech_suppresses_authoritative_turns_already_queued(
         "transcript": "Third",
     })
     third_task = next(iter(session._authoritative_turn_tasks))
-    await _wait_for_send_count(websocket, 1)
-    create = json.loads(websocket.send.call_args_list[0].args[0])
-    turn_id = create["response"]["metadata"]["hermes_turn_id"]
-    await session.handle_server_event({
-        "type": "response.done",
-        "response": {
-            "id": "response-3",
-            "status": "completed",
-            "metadata": {"hermes_turn_id": turn_id},
-        },
-    })
+    await complete_response(2, "response-3")
     await third_task
     assert calls == ["First", "Second", "Third"]
 
 
 @pytest.mark.asyncio
-async def test_delayed_transcription_keeps_its_speech_start_generation(config_mapping):
+async def test_delayed_transcriptions_preserve_both_answers_in_order(config_mapping):
     from plugins.platforms.discord.realtime_voice import (
         OpenAIRealtimeVoiceSession,
         RealtimeVoiceConfig,
@@ -562,24 +1958,34 @@ async def test_delayed_transcription_keeps_its_speech_start_generation(config_ma
         "item_id": "utterance-b",
         "transcript": "B",
     })
+    await session.handle_server_event({
+        "type": "input_audio_buffer.speech_stopped",
+        "item_id": "utterance-b",
+    })
 
     await _wait_for_send_count(websocket, 1)
-    create = json.loads(websocket.send.await_args.args[0])
-    assert create["response"]["input"][0]["content"][0]["text"] == "Answer to B"
-    turn_id = create["response"]["metadata"]["hermes_turn_id"]
+    first_create = json.loads(websocket.send.call_args_list[0].args[0])
+    assert first_create["response"]["input"][0]["content"][0]["text"] == "Answer to A"
+    first_turn_id = first_create["response"]["metadata"]["hermes_turn_id"]
     await session.handle_server_event({
-        "type": "response.created",
+        "type": "response.done",
         "response": {
-            "id": "response-b",
-            "metadata": {"hermes_turn_id": turn_id},
+            "id": "response-a",
+            "status": "completed",
+            "metadata": {"hermes_turn_id": first_turn_id},
         },
     })
+
+    await _wait_for_send_count(websocket, 2)
+    second_create = json.loads(websocket.send.call_args_list[1].args[0])
+    assert second_create["response"]["input"][0]["content"][0]["text"] == "Answer to B"
+    second_turn_id = second_create["response"]["metadata"]["hermes_turn_id"]
     await session.handle_server_event({
         "type": "response.done",
         "response": {
             "id": "response-b",
             "status": "completed",
-            "metadata": {"hermes_turn_id": turn_id},
+            "metadata": {"hermes_turn_id": second_turn_id},
         },
     })
     await asyncio.gather(*tuple(session._authoritative_turn_tasks))
@@ -1399,6 +2805,7 @@ def test_audio_queue_drops_stale_frame_instead_of_growing_unbounded(config_mappi
 
     assert session._audio_queue.get_nowait() == b"new"
     assert session.dropped_input_frames == 1
+    assert session._telemetry_frames_enqueued == 2
 
 
 @pytest.mark.asyncio
@@ -1424,6 +2831,9 @@ async def test_sender_adds_bounded_silence_after_discord_audio_stops(config_mapp
         assert calls[0].args[0] == speech_frame
         assert len(calls) > 1
         assert all(call.args[0] == b"\x00" * 3840 for call in calls[1:])
+        assert session._telemetry_frames_enqueued == 1
+        assert session._telemetry_real_frames_sent == 1
+        assert session._telemetry_padding_frames_sent == len(calls) - 1
 
         # Padding is finite: once the VAD window is covered, idle time must not
         # keep consuming paid Realtime input-audio tokens.
@@ -1485,6 +2895,7 @@ def _bare_adapter(realtime_config):
     adapter._voice_clients = {}
     adapter._realtime_transcript_callback = None
     adapter._realtime_turn_callback = None
+    adapter._conversation_capture_store = None
     return adapter
 
 
@@ -1529,6 +2940,69 @@ async def test_adapter_starts_routes_and_stops_realtime_session(config_mapping):
     await asyncio.sleep(0)
     assert 123 not in adapter._realtime_voice_sessions
     fake_session.close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_adapter_routes_only_frozen_owner_evidence_to_capture_store(config_mapping):
+    from plugins.platforms.discord.realtime_voice import RealtimeVoiceConfig
+
+    raw = config_mapping["discord"]["realtime_voice"]
+    raw["conversation_recording"] = {"enabled": True}
+    adapter = _bare_adapter(RealtimeVoiceConfig.from_mapping(config_mapping))
+    adapter._voice_mixers[123] = MagicMock()
+    adapter._realtime_voice_user_ids[123] = "42"
+    adapter._voice_sources[123] = {
+        "platform": "discord",
+        "chat_id": "456",
+        "user_id": "42",
+    }
+    capture_store = MagicMock()
+    adapter._conversation_capture_store = capture_store
+    fake_session = AsyncMock()
+    adapter._realtime_session_factory = MagicMock(return_value=fake_session)
+    adapter._realtime_turn_callback = AsyncMock(return_value="answer")
+
+    with patch(
+        "plugins.platforms.discord.realtime_voice.resolve_openai_voice_key",
+        return_value="secret",
+    ):
+        assert await adapter._start_realtime_voice(123) is True
+
+    callbacks = adapter._realtime_session_factory.call_args.kwargs
+    callbacks["on_input_pcm_sent"](b"provider-pcm")
+    await callbacks["on_authorized_speech"]()
+    assert await callbacks["on_user_transcript"]("Exact recognized text") == "answer"
+
+    capture_store.enqueue_pcm.assert_called_once_with(
+        guild_id="123", user_id="42", pcm=b"provider-pcm"
+    )
+    capture_store.note_authorized_speech.assert_called_once_with(
+        guild_id="123", user_id="42"
+    )
+    capture_store.append_transcript.assert_called_once_with(
+        guild_id="123",
+        user_id="42",
+        transcript="Exact recognized text",
+    )
+
+
+@pytest.mark.asyncio
+async def test_adapter_capture_store_lifecycle_is_independent_of_voice_disconnect(
+    config_mapping,
+):
+    from plugins.platforms.discord.realtime_voice import RealtimeVoiceConfig
+
+    adapter = _bare_adapter(RealtimeVoiceConfig.from_mapping(config_mapping))
+    capture_store = AsyncMock()
+    adapter._conversation_capture_store = capture_store
+
+    assert await adapter._start_conversation_capture_store() is True
+    await adapter._stop_realtime_voice(123)
+    capture_store.shutdown.assert_not_awaited()
+    await adapter._stop_conversation_capture_store()
+
+    capture_store.start.assert_awaited_once()
+    capture_store.shutdown.assert_awaited_once()
 
 
 @pytest.mark.asyncio

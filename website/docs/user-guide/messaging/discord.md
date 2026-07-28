@@ -751,6 +751,20 @@ discord:
 
 The user must appear in both `auto_join.user_ids` and the normal Discord authorization policy (`discord.allow_from`, `DISCORD_ALLOWED_USERS`, or an allowed role). Open or wildcard access never expands the auto-join list. Every allowlist entry must be a positive numeric Discord ID; a malformed entry disables auto-join instead of partially enabling it. The configured destination must be a text or announcement channel in the same server as the voice channel and user. Hermes silently ignores other users, unapproved channels, stale events, and duplicate voice-state events. When the user who triggered an automatic join leaves or moves out of that voice channel, Hermes disconnects; manually joined voice sessions are unaffected. The bot account needs Discord **Connect**, **Speak**, **View Channel**, and **Read Message History** permissions for the configured channels.
 
+### Realtime final-transcript coalescing
+
+OpenAI Realtime can finalize one spoken thought as several adjacent transcript items. By default Hermes preserves the legacy behavior and sends every finalized item to the authoritative agent immediately. An optional quiet window can merge adjacent final items into one authoritative turn:
+
+```yaml
+discord:
+  realtime_voice:
+    transcript_coalescing_ms: 300  # 0 = disabled; nonzero range: 50–2000
+```
+
+The timer starts only after speech is inactive. New speech cancels the timer immediately, so barge-in behavior is unchanged; once speech stops, the full quiet window starts again. Fragments are ordered by their correlated speech-start sequence when available, with arrival order as the safe fallback. Punctuation attaches to lexical text in the same batch; a punctuation-only batch is discarded. Closing or replacing the frozen Realtime session discards uncommitted fragments rather than leaking them into another binding.
+
+This setting addresses transcript **fragmentation**, not recognition substitutions. It adds up to the configured quiet-window latency after OpenAI has already finalized a fragment. Start around `300` ms and measure real turn counts and latency before raising it.
+
 ### Voice Channel Audio Effects (ambient + verbal acks)
 
 When the bot is in a voice channel, you can give it a more conversational feel: a short verbal acknowledgement ("let me look into that") before it starts working, and a subtle ambient "thinking" bed that plays underneath while tools run — the speech ducks the ambient down and swells it back when finished, similar to Grok voice mode.
@@ -768,7 +782,7 @@ discord:
     ambient_gain: 0.18     # idle bed loudness (0.0–1.0)
     duck_gain: 0.06        # ambient loudness while the bot is speaking
     speech_gain: 1.0       # TTS / acknowledgement loudness
-    ack_enabled: true      # speak a short phrase before the first tool call of a turn
+    ack_enabled: true      # speak a short phrase when the first tool call starts
     ack_phrases:           # picked at random; set to [] to disable the spoken ack
       - "Let me look into that."
       - "One moment."
@@ -776,7 +790,7 @@ discord:
 ```
 
 Notes:
-- The acknowledgement fires at most once per turn, only when the bot is in a voice channel and the mixer is active. It uses your configured TTS provider.
+- The acknowledgement fires at most once per turn when the first real tool call starts, including authoritative Realtime voice turns. Direct answers and turns without tools stay silent. It requires an active voice mixer and uses your configured TTS provider.
 - `ambient_path` accepts any file `ffmpeg` can decode; it's looped seamlessly. Leave it empty to use the built-in synthesised pad (no asset needed).
 - All settings live in `config.yaml` (not `.env`) — they're behavioral, not secrets.
 - When `voice_fx.enabled` is `false`, voice playback uses the original one-shot path and nothing changes.

@@ -641,6 +641,7 @@ class TestLoadGatewayConfig:
         hermes_home.mkdir()
         (hermes_home / "config.yaml").write_text(
             "discord:\n"
+            "  voice_timeout_seconds: 1200\n"
             "  websocket_liveness_interval_seconds: 17\n"
             "  websocket_liveness_failure_threshold: 4\n"
             "  websocket_heartbeat_ack_max_age_seconds: 75\n"
@@ -657,6 +658,7 @@ class TestLoadGatewayConfig:
         config = load_gateway_config()
 
         extra = config.platforms[Platform.DISCORD].extra
+        assert extra["voice_timeout_seconds"] == 1200
         assert extra["websocket_liveness_interval_seconds"] == 17
         assert extra["websocket_liveness_failure_threshold"] == 4
         assert extra["websocket_heartbeat_ack_max_age_seconds"] == 75
